@@ -19,6 +19,7 @@
 use super::protocol::{
     self, BodyKind, CODE_CALL_FAILURE, CODE_INVALID_JSON, ProtocolError, ProxyRequest, RequestId,
 };
+use super::reply::ReplyJson;
 use crate::blockchain::TargetBlockchain;
 use crate::jsonrpc::{JsonRpcRequest, RpcMethod};
 use crate::logs;
@@ -28,9 +29,9 @@ use crate::rpc::native_call::{self, execute_call};
 use crate::upstream::Multistream;
 use crate::upstream::selector::LabelSelector;
 use crate::upstream::traits::UpstreamError;
+use bytes::Bytes;
 use futures::FutureExt;
 use futures::stream::{self, FuturesOrdered, FuturesUnordered, Stream, StreamExt};
-use serde_json::value::RawValue;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -67,7 +68,7 @@ impl AccessMeta {
 pub(super) enum ResponseBody {
     /// One complete JSON value: a single call's response, or the error that
     /// refused the request as a whole.
-    Complete(String),
+    Complete(ReplyJson),
     /// A batch array in pieces, each sent as soon as it's ready so a fast call
     /// isn't held back by a slow one. Concatenated, they form `[a,b,c]`.
     Chunks(ChunkStream),
@@ -75,7 +76,10 @@ pub(super) enum ResponseBody {
 
 /// Pieces of a streamed response body. `Sync` because warp requires it of a
 /// body stream.
-pub(super) type ChunkStream = Pin<Box<dyn Stream<Item = String> + Send + Sync>>;
+pub(super) type ChunkStream = Pin<Box<dyn Stream<Item = Bytes> + Send + Sync>>;
+
+/// Replies to the calls of a batch, each when it's ready.
+type ReplyStream = Pin<Box<dyn Stream<Item = ReplyJson> + Send + Sync>>;
 
 /// Produce the JSON-RPC response for a request body.
 ///
@@ -92,15 +96,15 @@ pub async fn process(
 ) -> ResponseBody {
     let kind = match protocol::detect_kind(body) {
         Ok(kind) => kind,
-        Err(e) => return ResponseBody::Complete(protocol::build_protocol_error(&e)),
+        Err(e) => return ResponseBody::Complete(protocol::build_protocol_error(&e).into()),
     };
     let parsed = match protocol::parse_body(body) {
         Ok(value) => value,
-        Err(e) => return ResponseBody::Complete(protocol::build_protocol_error(&e)),
+        Err(e) => return ResponseBody::Complete(protocol::build_protocol_error(&e).into()),
     };
 
     match kind {
-        BodyKind::Single => match protocol::validate_item(&parsed) {
+        BodyKind::Single => match protocol::validate_item(parsed) {
             Ok(req) => {
                 let response = logs::with_context(
                     (*ctx).clone(),
@@ -108,7 +112,7 @@ pub async fn process(
                         &multistream,
                         DownstreamProtocol::HttpJsonRpc,
                         &chain,
-                        &req,
+                        req,
                         access.as_ref(),
                         0,
                     ),
@@ -116,7 +120,7 @@ pub async fn process(
                 .await;
                 ResponseBody::Complete(response)
             }
-            Err(e) => ResponseBody::Complete(protocol::build_protocol_error(&e)),
+            Err(e) => ResponseBody::Complete(protocol::build_protocol_error(&e).into()),
         },
         BodyKind::Batch => process_batch(parsed, multistream, chain, preserve_order, ctx, access),
     }
@@ -132,17 +136,17 @@ fn process_batch(
     ctx: Arc<logs::IngressContext>,
     access: Option<AccessMeta>,
 ) -> ResponseBody {
-    let Some(items) = parsed.as_array() else {
+    let serde_json::Value::Array(items) = parsed else {
         // First byte was `[` but the value isn't an array — malformed.
         let err = ProtocolError {
             code: CODE_INVALID_JSON,
             message: "Failed to parse JSON".to_string(),
             id: RequestId::fallback(),
         };
-        return ResponseBody::Complete(protocol::build_protocol_error(&err));
+        return ResponseBody::Complete(protocol::build_protocol_error(&err).into());
     };
     if items.is_empty() {
-        return ResponseBody::Complete("[]".to_string());
+        return ResponseBody::Complete("[]".to_string().into());
     }
 
     // Validation is all-or-nothing: a single invalid item aborts the whole
@@ -151,7 +155,7 @@ fn process_batch(
     for item in items {
         match protocol::validate_item(item) {
             Ok(req) => requests.push(req),
-            Err(e) => return ResponseBody::Complete(protocol::build_protocol_error(&e)),
+            Err(e) => return ResponseBody::Complete(protocol::build_protocol_error(&e).into()),
         }
     }
 
@@ -179,7 +183,7 @@ fn process_batch(
                         &multistream,
                         DownstreamProtocol::HttpJsonRpc,
                         &chain,
-                        &req,
+                        req,
                         access.as_ref(),
                         pos,
                     )
@@ -204,10 +208,11 @@ fn process_batch(
                     format!("call task failed: {e}"),
                     None,
                 )
+                .into()
             })
         })
     });
-    let replies: ChunkStream = if preserve_order {
+    let replies: ReplyStream = if preserve_order {
         // Still sends each reply once all the ones before it are done, rather
         // than waiting for the whole batch.
         Box::pin(calls.collect::<FuturesOrdered<_>>())
@@ -221,16 +226,17 @@ fn process_batch(
 /// Frame the replies as a JSON array the way legacy `asArray` does: `[` up
 /// front, each reply as it arrives with a comma before all but the first, and
 /// `]` after the last.
-fn json_array(replies: ChunkStream) -> ChunkStream {
-    let items = replies.enumerate().map(
-        |(i, reply)| {
-            if i == 0 { reply } else { format!(",{reply}") }
-        },
-    );
+fn json_array(replies: ReplyStream) -> ChunkStream {
+    // The comma and the parts of a reply go as chunks of their own: joining them
+    // would copy the whole reply, which may be hundreds of megabytes.
+    let items = replies.enumerate().flat_map(|(i, reply)| {
+        let separator = (i > 0).then(|| Bytes::from_static(b","));
+        stream::iter(separator.into_iter().chain(reply.into_parts()))
+    });
     Box::pin(
-        stream::once(async { "[".to_string() })
+        stream::once(async { Bytes::from_static(b"[") })
             .chain(items)
-            .chain(stream::once(async { "]".to_string() })),
+            .chain(stream::once(async { Bytes::from_static(b"]") })),
     )
 }
 
@@ -250,24 +256,29 @@ pub(super) async fn run(
     multistream: &Multistream,
     protocol: DownstreamProtocol,
     chain: &TargetBlockchain,
-    req: &ProxyRequest,
+    req: ProxyRequest,
     access: Option<&AccessMeta>,
     pos: usize,
-) -> String {
+) -> ReplyJson {
     let start = std::time::Instant::now();
-    let (body, outcome) = execute(multistream, req).await;
+    let ProxyRequest { id, method, params } = req;
+    // What the access log needs of the params is taken before the call, which
+    // consumes them, instead of keeping a copy of the params for it.
+    // The params are the "payload" of a proxy call, matching the legacy
+    // proxy that carried the params JSON as the item payload.
+    let params_size = access.map(|_| params_json_size(&params) as u64);
+    let params_logged = (access.is_some() && logs::include_messages()).then(|| params.to_string());
+
+    let (body, outcome) = execute(multistream, &id, &method, params).await;
     metrics::downstream_call(
         protocol,
         Some(chain),
-        native_call::call_method(multistream, &req.method),
+        native_call::call_method(multistream, &method),
         outcome.status,
         start.elapsed(),
     );
 
-    if let Some(meta) = access {
-        // The params are the "payload" of a proxy call, matching the legacy
-        // proxy that carried the params JSON as the item payload.
-        let params_size = params_json_size(&req.params) as u64;
+    if let (Some(meta), Some(params_size)) = (access, params_size) {
         logs::access_log(&access::AccessRecord::new(
             meta.channel,
             access::Payload::NativeCall(access::OnBlockchain::new(
@@ -283,11 +294,11 @@ pub(super) async fn run(
                     rpc_error: None,
                     payload_size_bytes: params_size,
                     native_call: access::NativeCallItemDetails {
-                        method: req.method.clone(),
+                        method,
                         id: pos as u32,
                         payload_size_bytes: params_size,
                         nonce: 0,
-                        request_params: logs::include_messages().then(|| req.params.to_string()),
+                        request_params: params_logged,
                     },
                     response_body: outcome.response,
                     error_message: outcome.error,
@@ -305,22 +316,44 @@ pub(super) async fn run(
 /// (the legacy proxy treated absent params as an empty payload).
 fn params_json_size(params: &serde_json::Value) -> usize {
     if params.is_null() {
-        0
-    } else {
-        params.to_string().len()
+        return 0;
+    }
+    let mut size = SizeCounter::default();
+    serde_json::to_writer(&mut size, params).expect("counting never fails");
+    size.0
+}
+
+/// A writer that only counts the bytes, to get the size of a serialized JSON
+/// without allocating it.
+#[derive(Default)]
+struct SizeCounter(usize);
+
+impl std::io::Write for SizeCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
-async fn execute(multistream: &Multistream, req: &ProxyRequest) -> (String, CallOutcome) {
+async fn execute(
+    multistream: &Multistream,
+    id: &RequestId,
+    method: &str,
+    params: serde_json::Value,
+) -> (ReplyJson, CallOutcome) {
     let include = logs::access_enabled() && logs::include_messages();
-    let method = match req.method.parse::<RpcMethod>() {
+    let method = match method.parse::<RpcMethod>() {
         Ok(method) => method,
         Err(_) => {
             // The transport never sees a malformed method name; report it the
             // way a node would rather than forwarding garbage.
-            let body = protocol::build_error(&req.id, -32601, "Method not found".to_string(), None);
+            let body = protocol::build_error(id, -32601, "Method not found".to_string(), None);
             return (
-                body,
+                body.into(),
                 CallOutcome {
                     succeed: false,
                     status: RequestStatus::Error,
@@ -333,7 +366,7 @@ async fn execute(multistream: &Multistream, req: &ProxyRequest) -> (String, Call
 
     // The upstream response id is ignored, so a fixed internal id is fine; the
     // caller's id is restored when the response is built.
-    let request = JsonRpcRequest::new(0, method, req.params.clone());
+    let request = JsonRpcRequest::new(0, method, params);
 
     // Proxy requests carry no label selector — that's a gRPC-only input.
     let routed = execute_call(multistream, &request, &LabelSelector::Any).await;
@@ -349,7 +382,7 @@ async fn execute(multistream: &Multistream, req: &ProxyRequest) -> (String, Call
                     error: include.then(|| err.message.clone()),
                 };
                 (
-                    protocol::build_error(&req.id, err.code, err.message, err.data),
+                    protocol::build_error(id, err.code, err.message, err.data).into(),
                     outcome,
                 )
             } else if let Some(result) = resp.result {
@@ -359,16 +392,18 @@ async fn execute(multistream: &Multistream, req: &ProxyRequest) -> (String, Call
                     response: include.then(|| result.get().to_string()),
                     error: None,
                 };
-                (protocol::build_success(&req.id, &result), outcome)
+                (protocol::build_success(id, result), outcome)
             } else {
-                let null = RawValue::from_string("null".to_string()).expect("valid json");
                 let outcome = CallOutcome {
                     succeed: true,
                     status,
                     response: include.then(|| "null".to_string()),
                     error: None,
                 };
-                (protocol::build_success(&req.id, &null), outcome)
+                (
+                    protocol::build_success_value(id, serde_json::Value::Null).into(),
+                    outcome,
+                )
             }
         }
         Err(e) => {
@@ -385,7 +420,7 @@ async fn execute(multistream: &Multistream, req: &ProxyRequest) -> (String, Call
                 error: include.then(|| e.to_string()),
             };
             (
-                protocol::build_error(&req.id, code, e.to_string(), None),
+                protocol::build_error(id, code, e.to_string(), None).into(),
                 outcome,
             )
         }
@@ -477,8 +512,8 @@ mod tests {
         )
         .await;
         match response {
-            ResponseBody::Complete(json) => json,
-            ResponseBody::Chunks(chunks) => chunks.collect::<Vec<_>>().await.concat(),
+            ResponseBody::Complete(reply) => reply.into_text(),
+            ResponseBody::Chunks(chunks) => join(chunks).await,
         }
     }
 
@@ -656,9 +691,26 @@ mod tests {
             .await
             {
                 ResponseBody::Chunks(chunks) => chunks,
-                ResponseBody::Complete(json) => panic!("expected a streamed batch, got {json}"),
+                ResponseBody::Complete(reply) => {
+                    panic!("expected a streamed batch, got {}", reply.into_text())
+                }
             }
         }
+    }
+
+    /// The whole streamed body as text.
+    async fn join(chunks: ChunkStream) -> String {
+        String::from_utf8(chunks.collect::<Vec<_>>().await.concat()).unwrap()
+    }
+
+    /// The next success reply of a batch, which comes in the parts up to the
+    /// closing `}`.
+    async fn next_reply(chunks: &mut ChunkStream) -> String {
+        let mut reply = Vec::new();
+        while !reply.ends_with(b"}") {
+            reply.extend_from_slice(&chunks.next().await.unwrap());
+        }
+        String::from_utf8(reply).unwrap()
     }
 
     /// A fast call's reply goes out as soon as it's done, not after the slow
@@ -670,13 +722,14 @@ mod tests {
 
         assert_eq!(chunks.next().await.unwrap(), "[");
         assert_eq!(
-            chunks.next().await.unwrap(),
+            next_reply(&mut chunks).await,
             r#"{"jsonrpc":"2.0","id":"fast","result":1}"#
         );
         assert!(started.elapsed() < std::time::Duration::from_secs(60));
+        assert_eq!(chunks.next().await.unwrap(), ",");
         assert_eq!(
-            chunks.next().await.unwrap(),
-            r#",{"jsonrpc":"2.0","id":"slow","result":60}"#
+            next_reply(&mut chunks).await,
+            r#"{"jsonrpc":"2.0","id":"slow","result":60}"#
         );
         assert_eq!(chunks.next().await.unwrap(), "]");
         assert_eq!(chunks.next().await, None);
@@ -692,13 +745,14 @@ mod tests {
 
         assert_eq!(chunks.next().await.unwrap(), "[");
         assert_eq!(
-            chunks.next().await.unwrap(),
+            next_reply(&mut chunks).await,
             r#"{"jsonrpc":"2.0","id":"fast","result":1}"#
         );
         assert!(started.elapsed() < std::time::Duration::from_secs(60));
+        assert_eq!(chunks.next().await.unwrap(), ",");
         assert_eq!(
-            chunks.next().await.unwrap(),
-            r#",{"jsonrpc":"2.0","id":"slow","result":60}"#
+            next_reply(&mut chunks).await,
+            r#"{"jsonrpc":"2.0","id":"slow","result":60}"#
         );
     }
 
@@ -709,7 +763,7 @@ mod tests {
         let body = br#"[{"jsonrpc":"2.0","id":"ok","method":"eth_blockNumber","params":[1]},{"jsonrpc":"2.0","id":"crash","method":"eth_blockNumber","params":["x"]}]"#;
         let chunks = batch_chunks(DelayUpstream::new(), body, true).await;
 
-        let replies = chunks.collect::<Vec<_>>().await.concat();
+        let replies = join(chunks).await;
 
         let replies: serde_json::Value = serde_json::from_str(&replies).unwrap();
         assert_eq!(replies[0]["result"], 1);

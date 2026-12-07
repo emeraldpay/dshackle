@@ -18,6 +18,7 @@ use crate::config::tls::BasicAuth;
 use crate::jsonrpc::{JsonRpcRequest, JsonRpcResponse};
 use crate::upstream::availability::UpstreamAvailability;
 use crate::upstream::head::{CurrentHead, Head};
+use crate::upstream::http_body;
 use crate::upstream::http_error::classify_non_200;
 use crate::upstream::id::UpstreamId;
 use crate::upstream::state::UpstreamState;
@@ -88,15 +89,13 @@ impl RpcUpstream for EthereumHttpUpstream {
             return Err(classify_non_200(&self.id, status, &body));
         }
 
-        let body = resp
-            .bytes()
-            .await
-            .map_err(|e| UpstreamError::Transport(e.to_string()))?;
-
-        tracing::trace!(upstream = %self.id, bytes = body.len(), "HTTP response received");
-
-        serde_json::from_slice::<JsonRpcResponse>(&body)
-            .map_err(|e| UpstreamError::InvalidResponse(e.to_string()))
+        let response = http_body::read_response(resp).await?;
+        tracing::trace!(
+            upstream = %self.id,
+            bytes = response.result.as_ref().map(|r| r.get().len()).unwrap_or(0),
+            "HTTP response received"
+        );
+        Ok(response)
     }
 
     fn id(&self) -> &UpstreamId {

@@ -21,6 +21,7 @@
 
 mod handler;
 mod protocol;
+mod reply;
 mod serve;
 mod ws;
 
@@ -40,7 +41,8 @@ use warp::Filter;
 use warp::Reply;
 use warp::http::HeaderMap;
 use warp::http::header::{
-    ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue,
+    ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_LENGTH, CONTENT_TYPE,
+    HeaderValue,
 };
 use warp::http::{Method, StatusCode};
 
@@ -311,8 +313,14 @@ async fn handle(
 impl Reply for handler::ResponseBody {
     fn into_response(self) -> warp::reply::Response {
         match self {
-            handler::ResponseBody::Complete(json) => {
-                warp::reply::with_status(json, StatusCode::OK).into_response()
+            handler::ResponseBody::Complete(reply) => {
+                // It's a stream only to send the parts without joining them, so
+                // the length is set here to still have the response not chunked.
+                let length = HeaderValue::from(reply.len() as u64);
+                let parts = futures::stream::iter(reply.into_parts()).map(Ok::<_, Infallible>);
+                let mut response = warp::reply::stream(parts).into_response();
+                response.headers_mut().insert(CONTENT_LENGTH, length);
+                response
             }
             handler::ResponseBody::Chunks(chunks) => {
                 warp::reply::stream(chunks.map(Ok::<_, Infallible>)).into_response()
@@ -424,6 +432,8 @@ mod tests {
             .await;
         assert_eq!(resp.status(), 200);
         assert_eq!(resp.headers()["content-type"], "application/json");
+        // the reply is sent in parts, but still with its length and not chunked
+        assert_eq!(resp.headers()["content-length"], "39");
         assert_eq!(
             resp.body(),
             &b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x1\"}"[..]

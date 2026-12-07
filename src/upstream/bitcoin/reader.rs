@@ -27,10 +27,9 @@
 
 use crate::cache::{CacheTag, Caches};
 use crate::data::{BlockId, TxContainer, TxId};
-use crate::jsonrpc::JsonRpcRequest;
+use crate::jsonrpc::{JsonRpcRequest, RawJson};
 use crate::upstream::bitcoin::head::parse_btc_block_value;
 use crate::upstream::egress::ChainAccess;
-use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -131,7 +130,7 @@ impl BitcoinReader {
 
     /// Route a request and return its successful result, or `None` on a
     /// transport failure or a JSON-RPC error.
-    async fn call_result(&self, request: &JsonRpcRequest) -> Option<Box<RawValue>> {
+    async fn call_result(&self, request: &JsonRpcRequest) -> Option<RawJson> {
         let response = self.access.call(request).await.ok()?;
         if response.error.is_some() {
             return None;

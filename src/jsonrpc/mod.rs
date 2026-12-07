@@ -14,6 +14,11 @@
 
 //! JSON-RPC 2.0 wire types for communicating with upstream blockchain nodes.
 
+mod raw_json;
+
+pub use raw_json::RawJson;
+
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::fmt;
@@ -139,14 +144,18 @@ impl JsonRpcRequest {
 
 /// Incoming JSON-RPC 2.0 response from an upstream node.
 ///
-/// The `result` field is kept as raw JSON bytes (`RawValue`) to avoid
+/// The `result` field is kept as raw JSON bytes ([`RawJson`]) to avoid
 /// deserializing and re-serializing upstream data — preserving it exactly
 /// as the upstream returned it.
+///
+/// A response received from an upstream is to be read with
+/// [`parse`](Self::parse), which doesn't copy the result. `Deserialize` does
+/// copy it, so it's only for small ones.
 #[derive(Debug, Deserialize)]
 pub struct JsonRpcResponse {
     #[allow(dead_code)]
     pub id: serde_json::Value,
-    pub result: Option<Box<RawValue>>,
+    pub result: Option<RawJson>,
     pub error: Option<JsonRpcError>,
     /// Signature supplied by a remote Dshackle upstream, to be passed through to
     /// the client unchanged rather than re-signed locally. Absent for plain node
@@ -156,7 +165,28 @@ pub struct JsonRpcResponse {
     pub provided_signature: Option<crate::signature::ProvidedSignature>,
 }
 
+/// The response as it's in the body: the `result` only refers to the body.
+#[derive(Deserialize)]
+struct BorrowedResponse<'a> {
+    id: serde_json::Value,
+    #[serde(borrow)]
+    result: Option<&'a RawValue>,
+    error: Option<JsonRpcError>,
+}
+
 impl JsonRpcResponse {
+    /// Parse a response body, keeping the `result` as a slice of the body and
+    /// not as a copy of it. The body lives as long as the result does.
+    pub fn parse(body: Bytes) -> Result<Self, serde_json::Error> {
+        let parsed: BorrowedResponse = serde_json::from_slice(&body)?;
+        Ok(Self {
+            id: parsed.id,
+            result: parsed.result.map(|raw| RawJson::slice_of(&body, raw)),
+            error: parsed.error,
+            provided_signature: None,
+        })
+    }
+
     /// Extract the result as a JSON string value (e.g. `"0x1f"` → `"0x1f"`).
     /// Returns `None` if the response carries an error, has no result, or
     /// the result is not a JSON string.
@@ -594,5 +624,46 @@ mod tests {
     fn is_non_empty_false_for_error() {
         let r = parse_resp(r#"{"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"x"}}"#);
         assert!(!r.is_non_empty_result());
+    }
+
+    #[test]
+    fn parse_keeps_result_as_slice_of_body() {
+        let body = Bytes::from(r#"{"jsonrpc":"2.0","id":7,"result":{"a": [1, 2]}}"#.to_string());
+        let range = body.as_ptr_range();
+
+        let resp = JsonRpcResponse::parse(body).unwrap();
+
+        assert_eq!(resp.id, serde_json::json!(7));
+        let result = resp.result.unwrap();
+        assert_eq!(result.get(), r#"{"a": [1, 2]}"#);
+        assert!(range.contains(&result.into_bytes().as_ptr()));
+    }
+
+    #[test]
+    fn parse_null_result_as_none() {
+        let body = Bytes::from_static(br#"{"jsonrpc":"2.0","id":1,"result":null}"#);
+
+        let resp = JsonRpcResponse::parse(body).unwrap();
+
+        assert!(resp.result.is_none());
+        assert!(!resp.is_non_empty_result());
+    }
+
+    #[test]
+    fn parse_error_response() {
+        let body = Bytes::from_static(
+            br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"execution reverted"}}"#,
+        );
+
+        let resp = JsonRpcResponse::parse(body).unwrap();
+
+        assert!(resp.result.is_none());
+        assert_eq!(resp.error.unwrap().code, -32000);
+    }
+
+    #[test]
+    fn parse_rejects_broken_body() {
+        assert!(JsonRpcResponse::parse(Bytes::from_static(b"NOT JSON")).is_err());
+        assert!(JsonRpcResponse::parse(Bytes::from_static(br#"{"id": 1, "resu'"#)).is_err());
     }
 }
