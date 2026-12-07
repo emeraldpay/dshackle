@@ -48,7 +48,7 @@ impl RpcUpstream for HardcodedMethods {
             tracing::trace!(upstream = %self.delegate.id(), method = %request.method, "hardcoded response");
             return Ok(JsonRpcResponse {
                 id: serde_json::Value::from(request.id),
-                result: Some(result.to_owned()),
+                result: Some(result.to_owned().into()),
                 error: None,
                 provided_signature: None,
             });

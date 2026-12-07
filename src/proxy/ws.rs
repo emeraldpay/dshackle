@@ -28,6 +28,7 @@ use crate::logs::access;
 use crate::metrics::{self, ApiMethod, DownstreamProtocol, RequestStatus};
 use crate::upstream::egress::EgressError;
 use futures::{SinkExt, StreamExt};
+use serde_json::value::RawValue;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -120,12 +121,12 @@ pub async fn serve(socket: WebSocket, route: Arc<ProxyRoute>, ctx: Arc<logs::Ing
                         &multistream,
                         DownstreamProtocol::WsJsonRpc,
                         &chain,
-                        &req,
+                        req,
                         access.as_ref(),
                         0,
                     )
                     .await;
-                    let _ = out_tx.send(Message::text(response)).await;
+                    let _ = out_tx.send(Message::text(response.into_text())).await;
                 }));
             }
         }
@@ -147,7 +148,7 @@ fn parse_single(bytes: &[u8]) -> Option<ProxyRequest> {
         return None;
     }
     let value = protocol::parse_body(bytes).ok()?;
-    protocol::validate_item(&value).ok()
+    protocol::validate_item(value).ok()
 }
 
 /// Start a subscription: respond with its id, then pump its events back wrapped
@@ -295,18 +296,50 @@ fn subscribe_params(params: &serde_json::Value) -> Option<(String, Option<serde_
 /// if the event isn't valid JSON (it always is, coming from the Ethereum
 /// egress — the only kind a proxy route carries).
 fn subscription_message(sub_id: &str, event: &[u8]) -> Option<String> {
-    let result: serde_json::Value = serde_json::from_slice(event).ok()?;
-    let envelope = serde_json::json!({
-        "jsonrpc": "2.0",
-        "method": "eth_subscription",
-        "params": { "subscription": sub_id, "result": result },
-    });
-    serde_json::to_string(&envelope).ok()
+    // The event goes into the envelope as it is, without building a JSON tree
+    // of it just to serialize it back.
+    let result: &RawValue = serde_json::from_slice(event).ok()?;
+    serde_json::to_string(&SubscriptionEnvelope {
+        jsonrpc: "2.0",
+        method: "eth_subscription",
+        params: SubscriptionEvent {
+            subscription: sub_id,
+            result,
+        },
+    })
+    .ok()
+}
+
+/// The `eth_subscription` notification sent to a subscriber.
+#[derive(serde::Serialize)]
+struct SubscriptionEnvelope<'a> {
+    jsonrpc: &'static str,
+    method: &'static str,
+    params: SubscriptionEvent<'a>,
+}
+
+/// The subscription id goes before the result, unlike in the legacy version, so
+/// a client reading the message as a stream knows which subscription it is, and
+/// how to parse the result, before the result comes.
+#[derive(serde::Serialize)]
+struct SubscriptionEvent<'a> {
+    subscription: &'a str,
+    result: &'a RawValue,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subscription_message_has_id_before_result() {
+        let msg = subscription_message("0xa1", br#"{"number":"0x10"}"#).unwrap();
+
+        assert_eq!(
+            msg,
+            r#"{"jsonrpc":"2.0","method":"eth_subscription","params":{"subscription":"0xa1","result":{"number":"0x10"}}}"#
+        );
+    }
 
     fn result_of(msg: &str) -> serde_json::Value {
         let value: serde_json::Value = serde_json::from_str(msg).unwrap();

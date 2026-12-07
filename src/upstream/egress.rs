@@ -374,13 +374,13 @@ fn new_head_message(block: &BlockContainer, raw_header: Option<&[u8]>) -> Vec<u8
     );
 
     if let Some(raw) = raw_header
-        && let Ok(serde_json::Value::Object(header)) =
+        && let Ok(serde_json::Value::Object(mut header)) =
             serde_json::from_slice::<serde_json::Value>(raw)
     {
         for field in NEW_HEAD_HEADER_FIELDS {
-            match header.get(field) {
+            match header.remove(field) {
                 Some(value) if !value.is_null() => {
-                    msg.insert(field.to_string(), value.clone());
+                    msg.insert(field.to_string(), value);
                 }
                 _ => {}
             }

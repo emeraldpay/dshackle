@@ -32,6 +32,7 @@ pub mod fanout;
 pub mod fees;
 pub mod fork;
 pub mod head;
+mod http_body;
 pub mod http_error;
 pub mod id;
 mod identified;

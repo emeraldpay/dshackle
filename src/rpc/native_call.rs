@@ -122,7 +122,8 @@ pub async fn execute_native_call(
                 // `resultOrEmpty`), so a null result the client asked to be
                 // signed still carries a signature.
                 let payload = match resp.result {
-                    Some(result) => result.get().as_bytes().to_vec(),
+                    // reuses the buffer of the result, which may be megabytes
+                    Some(result) => result.into_vec(),
                     None => b"null".to_vec(),
                 };
                 tracing::trace!(id = item.id, method = %item.method, bytes = payload.len(), "call succeeded");

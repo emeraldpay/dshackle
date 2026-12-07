@@ -180,7 +180,7 @@ Then make RPC calls or subscriptions:
 > | {"jsonrpc":"2.0", "id": 1, "method": "eth_subscribe", "params": ["newHeads"]}
 
 < | {"jsonrpc":"2.0","id":1,"result":"1f8"}
-< | {"jsonrpc":"2.0","method":"eth_subscription","params":{"result":{....},"subscription":"1f8"}}
+< | {"jsonrpc":"2.0","method":"eth_subscription","params":{"subscription":"1f8","result":{....}}}
 ----
 
 ==== Access using gRPC

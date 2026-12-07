@@ -18,7 +18,7 @@
 //! server. RPC calls are forwarded via the `NativeCall` gRPC method, and head
 //! tracking uses the `SubscribeHead` stream.
 
-use crate::jsonrpc::{JsonRpcError, JsonRpcRequest, JsonRpcResponse};
+use crate::jsonrpc::{JsonRpcError, JsonRpcRequest, JsonRpcResponse, RawJson};
 use crate::signature::ProvidedSignature;
 use crate::upstream::availability::UpstreamAvailability;
 use crate::upstream::dshackle::connection::RemoteClient;
@@ -28,7 +28,6 @@ use crate::upstream::overload::Refusal;
 use crate::upstream::state::UpstreamState;
 use crate::upstream::traits::{RpcUpstream, UpstreamError};
 use emerald_api::proto::blockchain::{NativeCallItem, NativeCallReplySignature, NativeCallRequest};
-use serde_json::value::RawValue;
 use std::sync::Arc;
 
 /// A single-blockchain upstream backed by a remote Dshackle gRPC server.
@@ -143,10 +142,7 @@ impl RpcUpstream for DshackleUpstream {
         let result = if reply.payload.is_empty() {
             None
         } else {
-            let json_str = String::from_utf8(reply.payload).map_err(|e| {
-                UpstreamError::InvalidResponse(format!("payload is not valid UTF-8: {e}"))
-            })?;
-            Some(RawValue::from_string(json_str).map_err(|e| {
+            Some(RawJson::from_vec(reply.payload).map_err(|e| {
                 UpstreamError::InvalidResponse(format!("payload is not valid JSON: {e}"))
             })?)
         };

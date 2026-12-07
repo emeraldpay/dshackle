@@ -21,13 +21,15 @@
 //! connection.
 
 use crate::config::tls::BasicAuth;
-use crate::jsonrpc::{JsonRpcRequest, JsonRpcResponse};
+use crate::jsonrpc::{JsonRpcError, JsonRpcRequest, JsonRpcResponse, RawJson, RpcMethod};
 use crate::upstream::pause::{PauseHandle, PauseReason};
 use crate::upstream::quorum::is_unavailable_status;
 use crate::upstream::traits::UpstreamError;
 use base64::Engine as _;
+use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::value::RawValue;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -199,8 +201,12 @@ impl WsConnection {
         };
 
         // Build request with the internal ID for wire-level matching
-        let wire_request =
-            JsonRpcRequest::new(internal_id, request.method.clone(), request.params.clone());
+        let wire_request = WireRequest {
+            jsonrpc: request.jsonrpc,
+            id: internal_id,
+            method: &request.method,
+            params: &request.params,
+        };
         let json = match serde_json::to_string(&wire_request) {
             Ok(j) => j,
             Err(e) => {
@@ -467,11 +473,11 @@ async fn connect_and_run(
             msg = ws_read.next() => {
                 match msg {
                     Some(Ok(tungstenite::Message::Text(text))) => {
-                        handle_incoming_message(label, state, &text);
+                        handle_incoming_message(label, state, Bytes::from(text));
                     }
                     Some(Ok(tungstenite::Message::Binary(data))) => {
-                        if let Ok(text) = std::str::from_utf8(&data) {
-                            handle_incoming_message(label, state, text);
+                        if std::str::from_utf8(&data).is_ok() {
+                            handle_incoming_message(label, state, data);
                         } else {
                             tracing::warn!("{label}: received non-UTF-8 binary WS message");
                         }
@@ -518,45 +524,60 @@ async fn connect_and_run(
 }
 
 /// Route an incoming WS message to either a pending RPC caller or a subscription.
-fn handle_incoming_message(label: &str, state: &WsConnectionInner, text: &str) {
-    // Try subscription notification first (has "method" field, no numeric "id")
-    if let Ok(notif) = serde_json::from_str::<SubscriptionNotification>(text) {
-        if notif.method == "eth_subscription" {
-            let mut subs = state
-                .subscriptions
-                .lock()
-                .expect("subscriptions lock poisoned");
-            if let Some(tx) = subs.get(&notif.params.subscription) {
-                if tx.send(notif.params.result).is_err() {
-                    tracing::debug!(
-                        "{label}: subscription receiver dropped for {}, removing",
-                        notif.params.subscription,
-                    );
-                    subs.remove(&notif.params.subscription);
-                }
-            }
-            return;
-        }
-    }
-
-    // Standard JSON-RPC response — route to the matching pending request
-    let response: JsonRpcResponse = match serde_json::from_str(text) {
-        Ok(r) => r,
+fn handle_incoming_message(label: &str, state: &WsConnectionInner, text: Bytes) {
+    // A message is parsed once for both kinds, a notification and a response,
+    // because a response may be hundreds of megabytes, and trying one kind after
+    // another would go through all of it twice.
+    let message: IncomingMessage = match serde_json::from_slice(&text) {
+        Ok(message) => message,
         Err(e) => {
             tracing::debug!("{label}: ignoring unparseable WS message: {e}");
             return;
         }
     };
 
-    let msg_id = match response.id.as_u64() {
+    if message.method.as_deref() == Some("eth_subscription") {
+        let Some(SubscriptionParams {
+            subscription: Some(subscription),
+            result: Some(result),
+        }) = message.params
+        else {
+            tracing::debug!("{label}: ignoring WS notification without a subscription or a result");
+            return;
+        };
+        let mut subs = state
+            .subscriptions
+            .lock()
+            .expect("subscriptions lock poisoned");
+        if let Some(tx) = subs.get(subscription.as_ref()) {
+            if tx.send(result.to_owned()).is_err() {
+                tracing::debug!(
+                    "{label}: subscription receiver dropped for {subscription}, removing"
+                );
+                subs.remove(subscription.as_ref());
+            }
+        }
+        return;
+    }
+
+    // Standard JSON-RPC response — route to the matching pending request
+    let Some(id) = message.id else {
+        tracing::debug!("{label}: ignoring WS message without an id");
+        return;
+    };
+    let msg_id = match id.as_u64() {
         Some(n) => n as u32,
         None => {
-            tracing::debug!(
-                "{label}: ignoring WS message with non-numeric id: {}",
-                response.id
-            );
+            tracing::debug!("{label}: ignoring WS message with non-numeric id: {id}");
             return;
         }
+    };
+    let response = JsonRpcResponse {
+        id,
+        // The result stays a part of the received frame, it's not copied.
+        result: message.result.map(|raw| RawJson::slice_of(&text, raw)),
+        error: message.error,
+        provided_signature: None,
     };
 
     let sender = {
@@ -593,17 +614,48 @@ fn cleanup_on_disconnect(state: &WsConnectionInner, reason: &str) {
 
 // ─── Subscription notification wire types ───────────────────────────────────
 
-/// An `eth_subscription` notification from the node.
-#[derive(serde::Deserialize)]
-struct SubscriptionNotification {
-    method: String,
-    params: SubscriptionParams,
+/// A request as it's sent to the node: the original one with the id replaced by
+/// the connection's own. It borrows the method and the params to not copy them
+/// just for another id.
+#[derive(serde::Serialize)]
+struct WireRequest<'a> {
+    jsonrpc: &'static str,
+    id: u32,
+    method: &'a RpcMethod,
+    params: &'a serde_json::Value,
 }
 
+/// Any message a node sends: a response to a call, or an `eth_subscription`
+/// notification. It has the fields of both, to tell them apart after a single
+/// parse, and it only refers to the frame it's parsed from.
 #[derive(serde::Deserialize)]
-struct SubscriptionParams {
-    subscription: String,
-    result: Box<RawValue>,
+struct IncomingMessage<'a> {
+    id: Option<serde_json::Value>,
+    #[serde(borrow)]
+    method: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    params: Option<SubscriptionParams<'a>>,
+    #[serde(borrow)]
+    result: Option<&'a RawValue>,
+    error: Option<JsonRpcError>,
+}
+
+/// The `params` of an `eth_subscription` notification.
+#[derive(serde::Deserialize)]
+struct SubscriptionParams<'a> {
+    #[serde(borrow)]
+    subscription: Option<Cow<'a, str>>,
+    #[serde(borrow, default, deserialize_with = "present_value")]
+    result: Option<&'a RawValue>,
+}
+
+/// Any value that is there, a `null` included, which a plain `Option` would
+/// take for a missing one. A notification with a `null` is still a notification.
+fn present_value<'de: 'a, 'a, D>(deserializer: D) -> Result<Option<&'a RawValue>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    <&RawValue as serde::Deserialize>::deserialize(deserializer).map(Some)
 }
 
 #[cfg(test)]
@@ -788,6 +840,32 @@ mod tests {
         .await
         .expect("connected to the stub node");
         conn
+    }
+
+    #[test]
+    fn incoming_response_keeps_result_as_slice_of_frame() {
+        let frame = Bytes::from_static(br#"{"jsonrpc":"2.0","id":5,"result":{"a":[1,2]}}"#);
+
+        let message: IncomingMessage = serde_json::from_slice(&frame).unwrap();
+
+        assert!(message.method.is_none());
+        assert_eq!(message.id, Some(serde_json::json!(5)));
+        let result = RawJson::slice_of(&frame, message.result.unwrap());
+        assert_eq!(result.get(), r#"{"a":[1,2]}"#);
+        assert!(frame.as_ptr_range().contains(&result.into_bytes().as_ptr()));
+    }
+
+    #[test]
+    fn incoming_notification_has_subscription_and_result() {
+        let frame = br#"{"jsonrpc":"2.0","method":"eth_subscription","params":{"subscription":"0x1f","result":null}}"#;
+
+        let message: IncomingMessage = serde_json::from_slice(frame).unwrap();
+
+        assert_eq!(message.method.as_deref(), Some("eth_subscription"));
+        assert!(message.id.is_none());
+        let params = message.params.unwrap();
+        assert_eq!(params.subscription.as_deref(), Some("0x1f"));
+        assert_eq!(params.result.unwrap().get(), "null");
     }
 
     #[tokio::test]

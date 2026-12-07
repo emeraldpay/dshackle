@@ -41,13 +41,12 @@
 
 use crate::cache::{CacheTag, Caches};
 use crate::data::{BlockContainer, BlockId, TxContainer, TxId};
-use crate::jsonrpc::{JsonRpcRequest, JsonRpcResponse, RpcMethod};
+use crate::jsonrpc::{JsonRpcRequest, JsonRpcResponse, RawJson, RpcMethod};
 use crate::upstream::availability::UpstreamAvailability;
 use crate::upstream::head::Head;
 use crate::upstream::id::UpstreamId;
 use crate::upstream::state::UpstreamState;
 use crate::upstream::traits::{RpcUpstream, UpstreamError};
-use serde_json::value::RawValue;
 use std::sync::Arc;
 
 /// A request for immutable data that the cache can hold.
@@ -199,8 +198,8 @@ impl CachingUpstream {
 
 /// Build a successful response carrying the given JSON bytes as the result.
 fn json_response(request_id: u32, json: &[u8]) -> Option<JsonRpcResponse> {
-    let json_str = std::str::from_utf8(json).ok()?;
-    let raw = RawValue::from_string(json_str.to_owned()).ok()?;
+    // A copy, because the cache keeps the value much longer than a response lives.
+    let raw = RawJson::from_vec(json.to_vec()).ok()?;
     Some(JsonRpcResponse {
         id: serde_json::Value::from(request_id),
         result: Some(raw),

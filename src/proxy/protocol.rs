@@ -17,8 +17,10 @@
 //! `WriteRpcJson` behavior, including its exact error codes and messages so the
 //! proxy stays wire-compatible with the JVM implementation.
 
+use super::reply::ReplyJson;
+use crate::jsonrpc::RawJson;
+use bytes::Bytes;
 use serde::Serialize;
-use serde_json::value::RawValue;
 
 /// Malformed JSON or wrong root type.
 pub const CODE_INVALID_JSON: i64 = -32700;
@@ -120,7 +122,10 @@ pub fn parse_body(body: &[u8]) -> Result<serde_json::Value, ProtocolError> {
 
 /// Validate a single request object, extracting the fields needed to execute
 /// it. The checks and their messages mirror the legacy `jsonExtractor`.
-pub fn validate_item(item: &serde_json::Value) -> Result<ProxyRequest, ProtocolError> {
+///
+/// It takes the item to move the method and the params out of it, and not to
+/// copy them, as the params may be large (e.g., a raw transaction).
+pub fn validate_item(mut item: serde_json::Value) -> Result<ProxyRequest, ProtocolError> {
     // id first: must be present and a number or string (null is rejected). The
     // legacy "ID is not set" error carries no id, so it echoes the fallback.
     let id = match item.get("id").and_then(RequestId::from_value) {
@@ -149,9 +154,9 @@ pub fn validate_item(item: &serde_json::Value) -> Result<ProxyRequest, ProtocolE
         }
     }
 
-    let method = match item.get("method").and_then(|v| v.as_str()) {
-        Some(m) => m.to_string(),
-        None => {
+    let method = match item.get_mut("method").map(serde_json::Value::take) {
+        Some(serde_json::Value::String(m)) => m,
+        _ => {
             return Err(ProtocolError::invalid_request(
                 "Method is not set".to_string(),
                 id,
@@ -161,9 +166,9 @@ pub fn validate_item(item: &serde_json::Value) -> Result<ProxyRequest, ProtocolE
 
     // Params must be an array; absent or null becomes an empty array. Object
     // params are explicitly rejected, as in the legacy proxy.
-    let params = match item.get("params") {
+    let params = match item.get_mut("params").map(serde_json::Value::take) {
         None | Some(serde_json::Value::Null) => serde_json::Value::Array(Vec::new()),
-        Some(v @ serde_json::Value::Array(_)) => v.clone(),
+        Some(v @ serde_json::Value::Array(_)) => v,
         Some(_) => {
             return Err(ProtocolError::invalid_request(
                 "Params must be an array".to_string(),
@@ -176,13 +181,6 @@ pub fn validate_item(item: &serde_json::Value) -> Result<ProxyRequest, ProtocolE
 }
 
 // ─── Response serialization ─────────────────────────────────────────────────
-
-#[derive(Serialize)]
-struct SuccessResponse<'a> {
-    jsonrpc: &'static str,
-    id: &'a RequestId,
-    result: &'a RawValue,
-}
 
 #[derive(Serialize)]
 struct ErrorResponse<'a> {
@@ -199,22 +197,27 @@ struct ErrorBody {
     data: Option<serde_json::Value>,
 }
 
-/// Serialize a success response, forwarding the upstream `result` verbatim.
-pub fn build_success(id: &RequestId, result: &RawValue) -> String {
-    serde_json::to_string(&SuccessResponse {
-        jsonrpc: "2.0",
-        id,
-        result,
-    })
-    .expect("response serialization never fails")
+/// The start of a success response, up to the place of the result.
+fn success_prefix(id: &RequestId) -> String {
+    let id = serde_json::to_string(id).expect("response serialization never fails");
+    format!(r#"{{"jsonrpc":"2.0","id":{id},"result":"#)
+}
+
+/// Serialize a success response, forwarding the upstream `result` verbatim,
+/// in the same buffer it came in.
+pub fn build_success(id: &RequestId, result: RawJson) -> ReplyJson {
+    ReplyJson::from_parts(vec![
+        Bytes::from(success_prefix(id)),
+        result.into_bytes(),
+        Bytes::from_static(b"}"),
+    ])
 }
 
 /// Serialize a success response whose result is an owned JSON value (used for
 /// proxy-generated results like a subscription id or an unsubscribe boolean,
-/// where there is no upstream `RawValue` to forward).
+/// where there is no upstream result to forward).
 pub fn build_success_value(id: &RequestId, value: serde_json::Value) -> String {
-    let raw = RawValue::from_string(value.to_string()).expect("value serializes to valid json");
-    build_success(id, &raw)
+    format!("{}{value}}}", success_prefix(id))
 }
 
 /// Serialize an error response.
@@ -275,7 +278,7 @@ mod tests {
     fn valid_item_extracts_fields() {
         let item =
             serde_json::json!({"jsonrpc":"2.0","id":7,"method":"eth_blockNumber","params":[]});
-        let req = validate_item(&item).unwrap();
+        let req = validate_item(item).unwrap();
         assert_eq!(req.id, RequestId::Num(7));
         assert_eq!(req.method, "eth_blockNumber");
     }
@@ -283,14 +286,14 @@ mod tests {
     #[test]
     fn string_id_is_preserved() {
         let item = serde_json::json!({"jsonrpc":"2.0","id":"abc","method":"m"});
-        let req = validate_item(&item).unwrap();
+        let req = validate_item(item).unwrap();
         assert_eq!(req.id, RequestId::Str("abc".to_string()));
     }
 
     #[test]
     fn missing_id_is_invalid_request() {
         let item = serde_json::json!({"jsonrpc":"2.0","method":"m"});
-        let err = validate_item(&item).unwrap_err();
+        let err = validate_item(item).unwrap_err();
         assert_eq!(err.code, CODE_INVALID_REQUEST);
         assert_eq!(err.message, "ID is not set");
     }
@@ -298,14 +301,14 @@ mod tests {
     #[test]
     fn null_id_is_rejected() {
         let item = serde_json::json!({"jsonrpc":"2.0","id":null,"method":"m"});
-        let err = validate_item(&item).unwrap_err();
+        let err = validate_item(item).unwrap_err();
         assert_eq!(err.message, "ID is not set");
     }
 
     #[test]
     fn wrong_version_is_rejected_with_id_echoed() {
         let item = serde_json::json!({"jsonrpc":"1.0","id":3,"method":"m"});
-        let err = validate_item(&item).unwrap_err();
+        let err = validate_item(item).unwrap_err();
         assert_eq!(err.code, CODE_INVALID_REQUEST);
         assert_eq!(err.id, RequestId::Num(3));
         assert!(err.message.contains("Unsupported JSON RPC version"));
@@ -314,36 +317,45 @@ mod tests {
     #[test]
     fn missing_version_is_rejected() {
         let item = serde_json::json!({"id":3,"method":"m"});
-        let err = validate_item(&item).unwrap_err();
+        let err = validate_item(item).unwrap_err();
         assert_eq!(err.message, "jsonrpc version is not set");
     }
 
     #[test]
     fn missing_method_is_rejected() {
         let item = serde_json::json!({"jsonrpc":"2.0","id":3});
-        let err = validate_item(&item).unwrap_err();
+        let err = validate_item(item).unwrap_err();
         assert_eq!(err.message, "Method is not set");
     }
 
     #[test]
     fn object_params_are_rejected() {
         let item = serde_json::json!({"jsonrpc":"2.0","id":3,"method":"m","params":{"a":1}});
-        let err = validate_item(&item).unwrap_err();
+        let err = validate_item(item).unwrap_err();
         assert_eq!(err.message, "Params must be an array");
     }
 
     #[test]
     fn absent_params_default_to_empty_array() {
         let item = serde_json::json!({"jsonrpc":"2.0","id":3,"method":"m"});
-        let req = validate_item(&item).unwrap();
+        let req = validate_item(item).unwrap();
         assert_eq!(req.params, serde_json::json!([]));
     }
 
     #[test]
     fn success_response_forwards_raw_result() {
-        let raw = RawValue::from_string(r#"{"a":1}"#.to_string()).unwrap();
-        let body = build_success(&RequestId::Num(1), &raw);
-        assert_eq!(body, r#"{"jsonrpc":"2.0","id":1,"result":{"a":1}}"#);
+        let raw = RawJson::from_vec(br#"{"a":1}"#.to_vec()).unwrap();
+        let start = raw.get().as_ptr();
+
+        let body = build_success(&RequestId::Num(1), raw);
+
+        assert_eq!(body.len(), 41);
+        let parts = body.into_parts();
+        assert_eq!(parts[1].as_ptr(), start);
+        assert_eq!(
+            parts.concat(),
+            br#"{"jsonrpc":"2.0","id":1,"result":{"a":1}}"#
+        );
     }
 
     #[test]
