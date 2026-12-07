@@ -22,6 +22,7 @@ mod global;
 mod health;
 mod jsonrpc;
 mod logs;
+mod memory;
 mod metrics;
 mod proxy;
 mod rpc;

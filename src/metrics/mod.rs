@@ -29,6 +29,8 @@
 mod downstream;
 mod fork;
 mod logs;
+#[cfg(not(target_env = "msvc"))]
+mod memory;
 mod select;
 mod server;
 mod state;
@@ -121,6 +123,11 @@ pub fn init(config: &MonitoringConfig) {
     EXTENDED.store(config.extended, Ordering::SeqCst);
     ENABLED.store(true, Ordering::SeqCst);
     lazy_static::initialize(&METRICS);
+    // The stats are of jemalloc, which isn't used with MSVC.
+    #[cfg(not(target_env = "msvc"))]
+    if let Err(e) = REGISTRY.register(Box::new(memory::MemoryCollector::new(PREFIX))) {
+        tracing::warn!("Failed to register memory metrics: {}", e);
+    }
     if config.prometheus.enabled {
         server::start(&config.prometheus, &REGISTRY);
     }

@@ -339,6 +339,28 @@ The `log` label tells the two logs apart: `access` or `request`.
 
 NOTE: These replace the legacy `dshackle_monitoringLogs_*` metrics.
 
+=== Memory
+
+[cols="2a,1a,5"]
+|===
+| Metric | Labels | Description
+
+| `dshackle_memory_bytes`
+| `type`
+| Memory as measured by the allocator: `allocated` is what Dshackle uses, and `resident` is what the process holds, including the free memory not yet given back to the OS
+|===
+
+NOTE: It replaces the legacy `jvm_memory_*` metrics. It's not available on Windows.
+
+Dshackle uses jemalloc as the memory allocator (except on Windows, where it's the system one).
+In most cases it needs no configuration, but it can be tuned with the `MALLOC_CONF` environment variable (`_RJEM_MALLOC_CONF` on macOS), e.g., `MALLOC_CONF=narenas:4,dirty_decay_ms:5000`.
+
+- On Linux, jemalloc gives the freed memory back to the OS from background threads, about 10 seconds after it's freed (`dirty_decay_ms`).
+  `background_thread:false` turns it off, and then, as on macOS, the memory is given back only when Dshackle allocates again.
+- The number of arenas (`narenas`) is 4 per CPU the process may run on, which ignores a container CPU quota (e.g., Kubernetes `limits.cpu`), so it's usually 4 per CPU of the host.
+  For a small container on a large host, set it to about 4 per CPU of the quota to use less memory.
+- On Linux, jemalloc replaces the system `malloc`, so the glibc variables such as `MALLOC_ARENA_MAX` have no effect.
+
 == Grafana Dashboard
 
 Simple Grafana dashboard available link:../dashboard/dshackle.json[here]

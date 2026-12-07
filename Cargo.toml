@@ -55,6 +55,17 @@ sha2 = "0.11"
 redis = { version = "1.8", features = ["tokio-comp", "connection-manager"] }
 prost = "0.14"
 
+# jemalloc as the memory allocator, see `src/memory`. It doesn't build with MSVC, so there the system allocator stays.
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = "0.7"
+tikv-jemalloc-ctl = { version = "0.7", features = ["stats", "use_std"] }
+
+# Release the free memory from background threads; it's a build-time default, so `MALLOC_CONF` can still turn it off.
+# And export jemalloc as the plain `malloc`, to have one allocator in the process (the C code of the crypto libraries
+# included) which is configured with the standard `MALLOC_CONF` variable.
+[target.'cfg(target_os = "linux")'.dependencies]
+tikv-jemallocator = { version = "0.7", features = ["unprefixed_malloc_on_supported_platforms", "background_threads"] }
+
 [build-dependencies]
 prost-build = "0.14"
 shadow-rs = "2.0"
