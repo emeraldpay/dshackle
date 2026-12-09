@@ -8,9 +8,13 @@ jobs:
   publish-github:
     strategy:
       matrix:
-        os: [ "macos-latest", "ubuntu-latest", "macos-15-intel" ]
+        os: [ "macos-latest", "ubuntu-latest", "ubuntu-24.04-arm", "macos-15-intel" ]
     runs-on: ${{ matrix.os }}
     continue-on-error: true
+    env:
+      # Same as for the Docker image: on Linux arm64 jemalloc must support the kernels with 64K pages (2^16).
+      # It's for the whole job, since the binary is built again when looking for the target file.
+      AARCH64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_LG_PAGE: "16"
     steps:
       - uses: actions/checkout@master
         with:
@@ -74,41 +78,9 @@ jobs:
           overwrite: true
 
   publish-docker:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@master
-        with:
-          ref: ${{ github.ref }}
-          # .git goes into the Docker build context, and it must not carry the GitHub token there
-          persist-credentials: false
-
-      - name: Login to Docker Hub
-        uses: docker/login-action@v3
-        with:
-          username: ${{ vars.DOCKER_USERNAME }}
-          password: ${{ secrets.DOCKER_KEY }}
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Get Build Time
-        id: time
-        uses: nanzm/get-time-action@v1.0
-        with:
-          timeZone: 0
-          format: 'YYYYMMDDHHmmss'
-
-      - name: Build and push
-        uses: docker/build-push-action@v6
-        with:
-          # the checked out dir, since a Git context (the default) comes without .git, and the build needs it for the commit hash
-          context: .
-          push: true
-          tags: |
-            emeraldpay/dshackle:snapshot
-            emeraldpay/dshackle:${{ github.ref_name }}
-            emeraldpay/dshackle:${{ steps.time.outputs.time }}
-            emeraldpay/dshackle:${{ github.sha }}
+    uses: ./.github/workflows/docker.yaml
+    with:
+      tags: |
+        snapshot
+        ${{ github.ref_name }}
+    secrets: inherit
