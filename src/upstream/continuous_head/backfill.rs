@@ -15,34 +15,18 @@
 //! Recovering the blocks between the announced history and a new tip.
 
 use super::HISTORY_LIMIT;
+use super::fetcher::BlockFetcher;
 use super::history::HeadHistory;
 use super::source::BlockSource;
-use crate::data::{BlockContainer, BlockId};
+use crate::data::BlockContainer;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
-
-/// Limit for one block fetch. A block that slow to fetch is better given up
-/// on: the tip is then announced with a gap rather than late.
-const FETCH_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Limit for the whole walk. Every subscriber of the chain waits on it, so a
 /// slow upstream answering a deep walk block by block must not hold the head
 /// back for long.
 const WALK_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Pauses before each lookup of a block: the first goes out right away, the
-/// rest are retries. The routing may settle a lookup on the first answer, even
-/// a miss (a remote Dshackle's quorum, Bitcoin's "Block not found"), from a
-/// node that doesn't have the block yet: one slightly behind, or still on the
-/// old branch of a reorg. Each call starts at the next upstream in the
-/// round-robin order, so a retry usually asks another node, and the pause
-/// gives a node a moment to import the block.
-const ATTEMPT_DELAYS: [Duration; 3] = [
-    Duration::ZERO,
-    Duration::from_millis(50),
-    Duration::from_millis(100),
-];
 
 impl HeadHistory {
     /// The branch from the history to `tip`, oldest first, ready for
@@ -69,10 +53,7 @@ impl HeadHistory {
             return vec![tip];
         }
 
-        let fetcher = Fetcher {
-            source,
-            deadline: Instant::now() + WALK_TIMEOUT,
-        };
+        let fetcher = BlockFetcher::new(source, Instant::now() + WALK_TIMEOUT);
         let mut branch = vec![fetcher.with_parent(tip).await];
         while branch.len() <= HISTORY_LIMIT {
             let oldest = branch.last().expect("the branch starts with the tip");
@@ -97,62 +78,10 @@ impl HeadHistory {
     }
 }
 
-/// Fetches the blocks of one walk, within its deadline.
-struct Fetcher<'a> {
-    source: &'a dyn BlockSource,
-    deadline: Instant,
-}
-
-impl Fetcher<'_> {
-    /// A bare head (a remote Dshackle's `ChainHead`) carries no parent hash,
-    /// so there is nothing to walk from; looking the block itself up gives it
-    /// one.
-    async fn with_parent(&self, tip: Arc<BlockContainer>) -> Arc<BlockContainer> {
-        if tip.parent_hash.is_some() {
-            return tip;
-        }
-        match self
-            .block(&tip.hash, tip.height)
-            .await
-            .and_then(|b| b.parent_hash)
-        {
-            Some(parent_hash) => Arc::new(BlockContainer {
-                parent_hash: Some(parent_hash),
-                ..(*tip).clone()
-            }),
-            None => tip,
-        }
-    }
-
-    /// The block, retried on a miss while the walk has time left.
-    async fn block(&self, hash: &BlockId, height: u64) -> Option<BlockContainer> {
-        for delay in ATTEMPT_DELAYS {
-            if Instant::now() + delay >= self.deadline {
-                return None;
-            }
-            tokio::time::sleep(delay).await;
-            if let Some(block) = self.attempt(hash, height).await {
-                return Some(block);
-            }
-        }
-        None
-    }
-
-    /// One lookup, refusing an answer for a different block: an upstream may
-    /// resolve the request any way it likes, and a wrong block would corrupt
-    /// the branch.
-    async fn attempt(&self, hash: &BlockId, height: u64) -> Option<BlockContainer> {
-        let limit = self.deadline.min(Instant::now() + FETCH_TIMEOUT);
-        let block = tokio::time::timeout_at(limit, self.source.block_by_hash(hash, height))
-            .await
-            .ok()??;
-        (block.hash == *hash).then_some(block)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::upstream::continuous_head::fetcher::ATTEMPT_DELAYS;
     use crate::upstream::continuous_head::testing::{Chain, StoredBlocks, block};
 
     fn heights(branch: &[Arc<BlockContainer>]) -> Vec<(u64, u8)> {

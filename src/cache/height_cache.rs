@@ -18,7 +18,8 @@
 //! chain reorganization), the previous hash is returned so callers can evict
 //! the stale block from other caches.
 
-use crate::data::{BlockContainer, BlockId};
+use super::recent_entries;
+use crate::data::BlockId;
 use moka::sync::Cache;
 
 /// Default capacity — keeps mappings for up to 512 recent heights.
@@ -39,7 +40,7 @@ impl HeightCache {
 
     pub fn with_capacity(max_entries: u64) -> Self {
         Self {
-            inner: Cache::new(max_entries),
+            inner: recent_entries(max_entries),
         }
     }
 
@@ -48,48 +49,51 @@ impl HeightCache {
         self.inner.get(&height)
     }
 
-    /// Record the block's height→hash mapping.
+    /// The highest known height.
+    pub fn highest(&self) -> Option<u64> {
+        self.inner.iter().map(|(height, _)| *height).max()
+    }
+
+    /// Record which block is at the height.
     ///
     /// Returns the **previous** hash at that height if it was different from the
     /// new one — this signals a reorg and lets the caller evict the replaced
     /// block.
-    pub fn add(&self, block: &BlockContainer) -> Option<BlockId> {
-        let previous = self.inner.get(&block.height);
-        self.inner.insert(block.height, block.hash);
-        match previous {
-            Some(prev) if prev != block.hash => Some(prev),
-            _ => None,
+    pub fn set(&self, height: u64, hash: BlockId) -> Option<BlockId> {
+        let previous = self.inner.get(&height);
+        self.inner.insert(height, hash);
+        previous.filter(|previous| *previous != hash)
+    }
+
+    /// Forget the block at the height, whichever it is, and return it.
+    pub fn forget(&self, height: u64) -> Option<BlockId> {
+        self.inner.remove(&height)
+    }
+
+    /// Forget the block at the height, but only if it's the given one. Returns
+    /// whether it was.
+    pub fn remove(&self, height: u64, hash: &BlockId) -> bool {
+        let mapped = self.inner.get(&height) == Some(*hash);
+        if mapped {
+            self.inner.invalidate(&height);
         }
+        mapped
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data::TxId;
-    use jiff::Timestamp;
 
-    fn make_block(hash_byte: u8, height: u64) -> BlockContainer {
-        let mut hash = [0u8; 32];
-        hash[0] = hash_byte;
-        BlockContainer {
-            hash: BlockId::from_bytes(hash),
-            height,
-            parent_hash: None,
-            total_difficulty: alloy::primitives::U256::ZERO,
-            timestamp: Timestamp::UNIX_EPOCH,
-            transaction_hashes: Vec::<TxId>::new(),
-            json: None,
-            header_json: None,
-        }
+    fn hash(byte: u8) -> BlockId {
+        BlockId::from_bytes([byte; 32])
     }
 
     #[test]
     fn stores_and_retrieves_height() {
         let cache = HeightCache::new();
-        let block = make_block(1, 100);
-        cache.add(&block);
-        assert_eq!(cache.get(100), Some(block.hash));
+        cache.set(100, hash(1));
+        assert_eq!(cache.get(100), Some(hash(1)));
     }
 
     #[test]
@@ -101,22 +105,31 @@ mod tests {
     #[test]
     fn returns_none_when_same_hash_reinserted() {
         let cache = HeightCache::new();
-        let block = make_block(1, 100);
-        assert!(cache.add(&block).is_none());
+        assert!(cache.set(100, hash(1)).is_none());
         // Re-insert same block — no reorg
-        assert!(cache.add(&block).is_none());
+        assert!(cache.set(100, hash(1)).is_none());
     }
 
     #[test]
     fn detects_reorg() {
         let cache = HeightCache::new();
-        let original = make_block(1, 100);
-        let replacement = make_block(2, 100);
 
-        cache.add(&original);
-        let replaced = cache.add(&replacement);
+        cache.set(100, hash(1));
+        let replaced = cache.set(100, hash(2));
 
-        assert_eq!(replaced, Some(original.hash));
-        assert_eq!(cache.get(100), Some(replacement.hash));
+        assert_eq!(replaced, Some(hash(1)));
+        assert_eq!(cache.get(100), Some(hash(2)));
+    }
+
+    #[test]
+    fn keeps_the_latest_heights() {
+        let cache = HeightCache::with_capacity(16);
+
+        for height in 0..1000 {
+            cache.set(height, hash(1));
+            cache.inner.run_pending_tasks();
+            assert!(cache.get(height).is_some(), "height {height} is not kept");
+        }
+        assert_eq!(cache.highest(), Some(999));
     }
 }

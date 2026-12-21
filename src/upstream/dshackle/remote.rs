@@ -203,9 +203,7 @@ impl RemoteDshackle {
             self.call_timeout,
         ));
 
-        // Subscribe caching head before starting the poller so no blocks are missed
         let head = ds_upstream.head_height();
-        chains.cache_blocks_of(chain, &head);
 
         // The remote's head joins the chain's fork members like any local
         // upstream's, so the chain gets a `MergedHead` even when every

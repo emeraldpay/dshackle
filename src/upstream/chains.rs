@@ -19,7 +19,8 @@
 //! Dshackle that couldn't be reached then (or rejected the auth token) adds its
 //! chains once it connects.
 
-use super::continuous_head::{ContinuousHead, source};
+use super::continuous_head::ContinuousHead;
+use super::continuous_head::source::{self, BlockSource};
 use super::dshackle::connection::RemoteClient;
 use super::dshackle::subscribe::DshackleEgress;
 use super::egress::ChainAccess;
@@ -34,7 +35,6 @@ use super::status::ChainStatus;
 use super::traits::RpcUpstream;
 use crate::blockchain::TargetBlockchain;
 use crate::cache::{Caches, CachingHead, RedisCache};
-use crate::upstream::head::CurrentHead;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
@@ -61,9 +61,6 @@ struct State {
     continuous_heads: HashMap<TargetBlockchain, Arc<ContinuousHead>>,
     forks: HashMap<TargetBlockchain, Arc<ForkGroup>>,
     caches: HashMap<TargetBlockchain, Arc<Caches>>,
-    /// Writes each new block of the chain to its caches once, whichever of its
-    /// upstreams reports it first.
-    caching_heads: HashMap<TargetBlockchain, CachingHead>,
     /// A remote Dshackle client per chain to forward allowance requests to: the
     /// first one advertising that capability (legacy picks one upstream
     /// matching the ALLOWANCE capability).
@@ -106,25 +103,10 @@ impl Chains {
     }
 
     /// Adds the upstream to its chain's routing, merged head, and fork
-    /// detection, starting them if it's the first upstream there.
+    /// detection (which also feeds the chain's caches), starting them if it's
+    /// the first upstream there.
     pub fn join(&self, chain: TargetBlockchain, member: ChainMember) {
         let mut state = self.state.write().unwrap();
-        if let Some(fork) = member.fork {
-            // The merged head follows every upstream independently of the fork
-            // verdicts (same as the legacy `MergedPow/PosHead`): conflicts are
-            // resolved inside the merge, and any upstream can advance the head,
-            // so one stalled upstream can never stall the chain.
-            state
-                .heads
-                .entry(chain)
-                .or_insert_with(|| Arc::new(MergedHead::new(merge_order(chain))))
-                .follow(fork.priority, Arc::clone(&fork.head));
-            state
-                .forks
-                .entry(chain)
-                .or_insert_with(|| ForkGroup::new(chain))
-                .join(fork);
-        }
         match state.multistreams.get(&chain) {
             Some(multistream) => multistream.join(member.reader, member.methods),
             None => {
@@ -136,6 +118,27 @@ impl Chains {
                 lag::start_lag_tracking(Arc::clone(&multistream));
                 state.multistreams.insert(chain, multistream);
             }
+        }
+        if let Some(fork) = member.fork {
+            // The merged head follows every upstream independently of the fork
+            // verdicts (same as the legacy `MergedPow/PosHead`): conflicts are
+            // resolved inside the merge, and any upstream can advance the head,
+            // so one stalled upstream can never stall the chain.
+            state
+                .heads
+                .entry(chain)
+                .or_insert_with(|| Arc::new(MergedHead::new(merge_order(chain))))
+                .follow(fork.priority, Arc::clone(&fork.head));
+            let caches = self.caches_in(&mut state, chain);
+            let source = state.block_source(chain);
+            state
+                .forks
+                .entry(chain)
+                .or_insert_with(|| {
+                    let caching = CachingHead::new(caches, source);
+                    ForkGroup::new(chain, Arc::new(caching))
+                })
+                .join(fork);
         }
         state.start_continuous_head(chain);
     }
@@ -155,18 +158,6 @@ impl Chains {
             Arc::new(Caches::with_redis(redis))
         });
         Arc::clone(caches)
-    }
-
-    /// Caches each new block the `head` reports, unless another upstream of
-    /// the chain reported it already.
-    pub fn cache_blocks_of(&self, chain: TargetBlockchain, head: &CurrentHead) {
-        let caches = self.caches(chain);
-        let mut state = self.state.write().unwrap();
-        state
-            .caching_heads
-            .entry(chain)
-            .or_insert_with(|| CachingHead::new(caches))
-            .follow(head);
     }
 
     pub fn add_pending_source(&self, chain: TargetBlockchain, source: Arc<dyn PendingTxSource>) {
@@ -290,15 +281,21 @@ impl State {
         if self.continuous_heads.contains_key(&chain) {
             return;
         }
-        let (Some(merged), Some(multistream)) =
-            (self.heads.get(&chain), self.multistreams.get(&chain))
-        else {
+        if !self.multistreams.contains_key(&chain) {
+            return;
+        }
+        let source = self.block_source(chain);
+        let Some(merged) = self.heads.get(&chain) else {
             return;
         };
-        let access: Arc<dyn ChainAccess> = Arc::clone(multistream) as _;
-        let source = source::routed(chain.blockchain_type(), access);
-        self.continuous_heads
-            .insert(chain, ContinuousHead::start(merged, source));
+        let continuous = ContinuousHead::start(merged, source);
+        self.continuous_heads.insert(chain, continuous);
+    }
+
+    /// Reads the blocks of the chain through its own routing.
+    fn block_source(&self, chain: TargetBlockchain) -> Option<Arc<dyn BlockSource>> {
+        let access: Arc<dyn ChainAccess> = Arc::clone(self.multistreams.get(&chain)?) as _;
+        source::routed(chain.blockchain_type(), access)
     }
 }
 

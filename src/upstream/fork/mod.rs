@@ -17,7 +17,7 @@
 //! Each upstream reports its own latest block, but the upstreams may disagree:
 //! one can sit on a stale or orphaned chain. A [`ForkChoice`] inspects each new
 //! block against what the other upstreams have seen and classifies the upstream
-//! with a [`ForkStatus`]. Its [`ForkWatch`](watch::start_fork_watch) records
+//! with a [`ForkStatus`]. The [`ForkGroup`] of the chain records
 //! the verdict as a [`ForkState`] on the upstream's
 //! [`UpstreamState`](crate::upstream::state::UpstreamState), and routing keeps
 //! a forked upstream away from anything above the fork point.
@@ -40,7 +40,7 @@ pub use difficulty::DifficultyForkChoice;
 pub use group::ForkGroup;
 pub use never::NeverForkChoice;
 pub use priority::PriorityForkChoice;
-pub use watch::{ForkMember, start_fork_watch};
+pub use watch::ForkMember;
 
 use crate::data::BlockContainer;
 use crate::upstream::id::UpstreamId;
@@ -60,8 +60,10 @@ pub enum ForkStatus {
     /// On a known block, but behind the recognized head.
     Fallbehind,
     /// On a chain that diverges from the recognized one — forked. `common` is
-    /// the height of the last block both chains share.
-    Rejected { common: u64 },
+    /// the height of the last block both chains share, or none if it's deeper
+    /// than what is known of them. In that case the upstream may be not on
+    /// another fork but only far behind.
+    Rejected { common: Option<u64> },
 }
 
 impl ForkStatus {
@@ -82,7 +84,10 @@ impl ForkStatus {
 
     pub fn fork_state(&self) -> ForkState {
         match self {
-            ForkStatus::Rejected { common } => ForkState::Forked { common: *common },
+            // Genesis is the only block known to be shared
+            ForkStatus::Rejected { common } => ForkState::Forked {
+                common: common.unwrap_or(0),
+            },
             _ => ForkState::OnChain,
         }
     }

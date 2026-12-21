@@ -450,4 +450,24 @@ mod integration_tests {
         assert!(redis.read_tx(&tx.hash).await.is_none());
         assert!(redis.read_receipt(&tx.hash).await.is_none());
     }
+
+    /// Another instance may share the storage, or the entry may be already gone
+    /// from the memory.
+    #[tokio::test]
+    async fn transaction_of_replaced_block_is_not_read_from_redis() {
+        let (_container, conn) = start_redis().await;
+        let redis = RedisCache::new(conn, CHAIN_ID);
+        let caches = Caches::with_redis(Some(redis.clone()));
+        let replaced = settled_block(1, 100);
+        let tx = tx_of(&replaced, 0xaa);
+        caches.cache(CacheTag::Latest, replaced.clone());
+        redis.put_tx(&tx, replaced.timestamp).await;
+        redis.put_receipt(&tx, Some(106)).await;
+
+        caches.cache(CacheTag::Latest, settled_block(2, 100));
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        assert!(caches.read_tx_by_hash(&tx.hash).await.is_none());
+        assert!(caches.read_receipt_by_hash(&tx.hash).await.is_none());
+    }
 }

@@ -30,7 +30,9 @@
 //! - **block by hash** with transaction hashes only;
 //! - **block by hash with full transaction bodies** — assembled from the
 //!   cached block plus the individually cached transactions, and decomposed
-//!   into those parts when the response comes from the upstream;
+//!   into those parts when the response comes from the upstream. If the block
+//!   isn't known to be on the chain, its transactions serve only the same block
+//!   again;
 //! - **transaction by hash**;
 //! - **receipt by transaction hash** — cached only for blocks near the head.
 //!
@@ -39,7 +41,7 @@
 //! implementations in [`ethereum_codec`](super::ethereum_codec) and
 //! [`bitcoin_codec`](super::bitcoin_codec).
 
-use crate::cache::{CacheTag, Caches};
+use crate::cache::{BlockRef, CacheTag, Caches};
 use crate::data::{BlockContainer, BlockId, TxContainer, TxId};
 use crate::jsonrpc::{JsonRpcRequest, JsonRpcResponse, RawJson, RpcMethod};
 use crate::upstream::availability::UpstreamAvailability;
@@ -130,11 +132,21 @@ impl CachingUpstream {
             CacheableCall::FullBlock(hash) => {
                 let block = self.caches.read_block_by_hash(hash).await?;
                 block.json.as_ref()?;
+                if let Some(txs) = self.caches.get_block_txs(hash) {
+                    let full = self.codec.rebuild_full_block(&block, &txs)?;
+                    return json_response(request_id, full.as_bytes());
+                }
                 // Every transaction must be cached with its JSON — a partial
                 // set cannot produce a correct full block, so it's a miss
                 let mut txs: Vec<TxContainer> = Vec::with_capacity(block.transaction_hashes.len());
                 for id in &block.transaction_hashes {
-                    txs.push(self.caches.read_tx_by_hash(id).await?);
+                    let tx = self.caches.read_tx_by_hash(id).await?;
+                    // The block may be a replaced or a forked one, while the
+                    // transaction is cached as it is on the chain
+                    if tx.block_hash != Some(block.hash) {
+                        return None;
+                    }
+                    txs.push(tx);
                 }
                 let full = self.codec.rebuild_full_block(&block, &txs)?;
                 json_response(request_id, full.as_bytes())
@@ -167,10 +179,13 @@ impl CachingUpstream {
                     txs = txs.len(),
                     "caching full block response"
                 );
+                let location = BlockRef {
+                    hash: block.hash,
+                    height: block.height,
+                };
                 self.caches.cache(CacheTag::Requested, block);
-                for tx in txs {
-                    self.caches.cache_tx(CacheTag::Requested, tx);
-                }
+                self.caches
+                    .cache_block_txs(CacheTag::Requested, &location, txs);
             }
             CacheUpdate::Tx(tx) => {
                 tracing::trace!(
@@ -275,6 +290,7 @@ impl RpcUpstream for CachingUpstream {
 mod tests {
     use super::*;
     use crate::cache::EthereumCacheCodec;
+    use crate::cache::ethereum_full_block;
     use crate::upstream::head::CurrentHead;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -356,8 +372,15 @@ mod tests {
         )
     }
 
+    /// With the block of the stub known to be on the chain.
     fn caching(inner: Arc<StubUpstream>) -> CachingUpstream {
-        CachingUpstream::new(inner, Arc::new(Caches::new()), EthereumCacheCodec)
+        let caches = Arc::new(Caches::new());
+        // As it comes from a `newHeads` subscription, i.e., only the header
+        let (mut head, _) = ethereum_full_block::decompose(&full_block_json()).unwrap();
+        head.transaction_hashes = Vec::new();
+        head.json = None;
+        caches.cache(CacheTag::Latest, head);
+        CachingUpstream::new(inner, caches, EthereumCacheCodec)
     }
 
     #[tokio::test]
@@ -415,6 +438,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn transactions_are_not_cached_from_block_not_known_to_be_on_the_chain() {
+        let caches = Arc::new(Caches::new());
+        let up = CachingUpstream::new(
+            Arc::new(StubUpstream::new()),
+            Arc::clone(&caches),
+            EthereumCacheCodec,
+        );
+
+        up.call(&full_block_request()).await.unwrap();
+
+        assert!(
+            caches
+                .get_block_by_hash(&BLOCK_HASH.parse().unwrap())
+                .is_some()
+        );
+        assert_eq!(caches.get_hash_by_height(0x64), None);
+        assert!(caches.get_tx_by_hash(&TX_A_HASH.parse().unwrap()).is_none());
+    }
+
+    #[tokio::test]
+    async fn full_block_not_known_to_be_on_the_chain_is_cached() {
+        let inner = Arc::new(StubUpstream::new());
+        let up = CachingUpstream::new(
+            Arc::clone(&inner) as _,
+            Arc::new(Caches::new()),
+            EthereumCacheCodec,
+        );
+
+        let first = up.call(&full_block_request()).await.unwrap();
+        let second = up.call(&full_block_request()).await.unwrap();
+
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(first.result.unwrap().get(), second.result.unwrap().get());
+    }
+
+    #[tokio::test]
+    async fn full_block_is_not_built_with_transactions_of_another_block() {
+        let inner = Arc::new(StubUpstream::new());
+        let caches = Arc::new(Caches::new());
+        let up = CachingUpstream::new(
+            Arc::clone(&inner) as _,
+            Arc::clone(&caches),
+            EthereumCacheCodec,
+        );
+        let (block, txs) = ethereum_full_block::decompose(&full_block_json()).unwrap();
+        caches.cache(CacheTag::Requested, block);
+        for mut tx in txs {
+            tx.block_hash = Some(TX_A_HASH.parse().unwrap());
+            caches.cache_tx(CacheTag::Requested, tx);
+        }
+
+        up.call(&full_block_request()).await.unwrap();
+
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn full_block_with_missing_tx_goes_upstream() {
         let inner = Arc::new(StubUpstream::new());
         let caches = Arc::new(Caches::new());
@@ -425,7 +505,7 @@ mod tests {
         );
 
         // Cache holds the block-only part but not its transactions
-        let (block, _) = crate::cache::ethereum_full_block::decompose(&full_block_json()).unwrap();
+        let (block, _) = ethereum_full_block::decompose(&full_block_json()).unwrap();
         caches.cache(CacheTag::Requested, block);
 
         up.call(&full_block_request()).await.unwrap();
