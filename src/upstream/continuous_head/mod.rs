@@ -30,10 +30,11 @@
 //! that falls behind catches up from the history instead of skipping blocks.
 
 mod backfill;
+pub mod fetcher;
 mod history;
 pub mod source;
 #[cfg(test)]
-mod testing;
+pub mod testing;
 
 pub use history::SequencedBlock;
 

@@ -14,6 +14,7 @@
 
 //! In-memory LRU cache mapping block hashes to their full [`BlockContainer`].
 
+use super::recent_entries;
 use crate::data::{BlockContainer, BlockId};
 use moka::sync::Cache;
 
@@ -32,7 +33,7 @@ impl BlockByHashCache {
 
     pub fn with_capacity(max_entries: u64) -> Self {
         Self {
-            inner: Cache::new(max_entries),
+            inner: recent_entries(max_entries),
         }
     }
 
@@ -40,8 +41,15 @@ impl BlockByHashCache {
         self.inner.get(id)
     }
 
+    /// Add a block, unless it's already here with more data: a new head may come
+    /// as only a header after the block was requested by a client.
     pub fn add(&self, block: BlockContainer) {
-        self.inner.insert(block.hash, block);
+        let _ = self.inner.entry(block.hash).and_upsert_with(|known| {
+            match known.map(|entry| entry.into_value()) {
+                Some(known) if known.json.is_some() && block.json.is_none() => known,
+                _ => block,
+            }
+        });
     }
 
     pub fn evict(&self, id: &BlockId) {

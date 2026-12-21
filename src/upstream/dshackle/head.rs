@@ -193,10 +193,10 @@ impl Announcements {
 /// The announcement itself carries no parent hash, which PoS fork
 /// verification needs to link the block into a chain, and no block data. The
 /// full block fixes both, and warms the cache with the hottest possible
-/// entry: the `CachingHead` following this head stores blocks that carry
-/// their JSON, so the block is usually cached before the first client asks
-/// for it. When every attempt fails it falls back to the bare head, since
-/// tracking the height must never stall on the extra fetch.
+/// entry: the `CachingHead`, which gets the blocks of this head, stores blocks
+/// that carry their JSON, so the block is usually cached before the first
+/// client asks for it. When every attempt fails it falls back to the bare
+/// head, since tracking the height must never stall on the extra fetch.
 async fn enrich(
     upstream: &DshackleUpstream,
     blockchain_type: BlockchainType,

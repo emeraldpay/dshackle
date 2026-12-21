@@ -268,9 +268,8 @@ impl UpstreamManager {
                     };
 
                     // Start head tracking on exactly one transport per
-                    // upstream and subscribe the per-chain CachingHead to it.
-                    // That head is also the one the fork watcher follows for
-                    // this upstream.
+                    // upstream. That head is also the one the fork watcher
+                    // follows for this upstream.
                     // `disabled-methods` keeps a method off the WS
                     // connection, and for `eth_subscribe` that leaves nothing
                     // to subscribe to: neither the head nor the pending
@@ -289,7 +288,6 @@ impl UpstreamManager {
                     let fork_head: Option<Arc<CurrentHead>> = match (&ws_upstream, &http_upstream) {
                         (Some(ws_up), _) if !ws_subscriptions_disabled => {
                             let head = ws_up.head_height();
-                            chains.cache_blocks_of(chain, &head);
                             start_ws_head(Arc::clone(ws_up));
                             chains.add_pending_source(
                                 chain,
@@ -301,7 +299,6 @@ impl UpstreamManager {
                             // WS is the only transport, so the polling goes
                             // through it.
                             let head = ws_up.head_height();
-                            chains.cache_blocks_of(chain, &head);
                             start_head_poller(
                                 Arc::clone(ws_up) as Arc<dyn RpcUpstream>,
                                 Arc::clone(&head),
@@ -310,7 +307,6 @@ impl UpstreamManager {
                         }
                         (_, Some(http_up)) => {
                             let head = http_up.head_height();
-                            chains.cache_blocks_of(chain, &head);
                             // The poller's requests go through an instrumented
                             // view of the transport: the legacy head poller
                             // shares the instrumented client, so its calls are
@@ -518,7 +514,6 @@ impl UpstreamManager {
                         client,
                     );
                     let head = http_up.head_height();
-                    chains.cache_blocks_of(chain, &head);
                     let metered = MeteredUpstream::new(
                         Arc::new(http_up),
                         crate::metrics::UpstreamProtocol::HttpJsonRpc,

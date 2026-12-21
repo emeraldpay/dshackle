@@ -14,7 +14,8 @@
 
 //! In-memory LRU cache for transaction receipts of recent blocks.
 
-use crate::data::{BlockId, TxContainer, TxId};
+use super::recent_entries;
+use crate::data::{TxContainer, TxId};
 use moka::sync::Cache;
 
 /// How many recent blocks worth of receipts to keep.
@@ -41,7 +42,7 @@ impl ReceiptByHashCache {
 
     pub fn with_window(blocks: u64) -> Self {
         Self {
-            inner: Cache::new(blocks * TXS_PER_BLOCK),
+            inner: recent_entries(blocks * TXS_PER_BLOCK),
             blocks,
         }
     }
@@ -81,26 +82,31 @@ impl ReceiptByHashCache {
         }
     }
 
-    /// Evict every receipt recorded as belonging to the given block.
+    /// Whether the cache has a receipt for which `predicate` is true.
+    pub fn any(&self, predicate: impl Fn(&TxContainer) -> bool) -> bool {
+        self.inner.iter().any(|(_, tx)| predicate(&tx))
+    }
+
+    /// Evict every receipt for which `stale` is true, and return their ids.
     ///
-    /// Requires a full scan, so it is only the fallback for when the replaced
-    /// block itself is no longer cached and its transaction list is unknown.
-    pub fn evict_by_block(&self, block: &BlockId) {
+    /// Requires a full scan, so it's only for a reorg, when the transactions of
+    /// the replaced blocks may be not known.
+    pub fn evict_matching(&self, stale: impl Fn(&TxContainer) -> bool) -> Vec<TxId> {
         let ids: Vec<TxId> = self
             .inner
             .iter()
-            .filter(|(_, receipt)| receipt.block_hash == Some(*block))
+            .filter(|(_, receipt)| stale(receipt))
             .map(|(id, _)| *id)
             .collect();
-        for id in ids {
-            self.inner.invalidate(&id);
-        }
+        self.evict_all(&ids);
+        ids
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::data::BlockId;
     use std::sync::Arc;
 
     fn make_receipt(hash_byte: u8, block_byte: Option<u8>) -> TxContainer {
@@ -164,7 +170,7 @@ mod tests {
     }
 
     #[test]
-    fn evicts_by_block_scan() {
+    fn evicts_matching() {
         let cache = ReceiptByHashCache::new();
         cache.add(make_receipt(1, Some(10)));
         cache.add(make_receipt(2, Some(10)));
@@ -176,7 +182,11 @@ mod tests {
 
         let mut block = [0u8; 32];
         block[0] = 10;
-        cache.evict_by_block(&BlockId::from_bytes(block));
+        let block = BlockId::from_bytes(block);
+        let mut evicted = cache.evict_matching(|it| it.block_hash == Some(block));
+        evicted.sort_by_key(|id| id.to_hex());
+
+        assert_eq!(evicted, vec![tx_id(1), tx_id(2)]);
 
         assert!(cache.get(&tx_id(1)).is_none());
         assert!(cache.get(&tx_id(2)).is_none());

@@ -6,6 +6,8 @@ cache.
 Dshackle has enough information to effectively cache data and evict outdated values. If some data has been removed from
 the blockchain, for example when block was replaced with another block at the same height, then the old values are
 immediately evicted from the caches.
+A replaced block is still available by its hash, if a node has it, but Dshackle doesn't return it, or its transactions, as a
+part of the blockchain.
 
 === In-memory cache
 

@@ -450,4 +450,58 @@ mod integration_tests {
         assert!(redis.read_tx(&tx.hash).await.is_none());
         assert!(redis.read_receipt(&tx.hash).await.is_none());
     }
+
+    /// Another instance may share the storage, or the entry may be already gone
+    /// from the memory.
+    #[tokio::test]
+    async fn transaction_of_replaced_block_is_not_read_from_redis() {
+        let (_container, conn) = start_redis().await;
+        let redis = RedisCache::new(conn, CHAIN_ID);
+        let caches = Caches::with_redis(Some(redis.clone()));
+        let replaced = settled_block(1, 100);
+        let tx = tx_of(&replaced, 0xaa);
+        caches.cache(CacheTag::Latest, replaced.clone());
+        redis.put_tx(&tx, replaced.timestamp).await;
+        redis.put_receipt(&tx, Some(106)).await;
+
+        caches.cache(CacheTag::Latest, settled_block(2, 100));
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        assert!(caches.read_tx_by_hash(&tx.hash).await.is_none());
+        assert!(caches.read_receipt_by_hash(&tx.hash).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn transaction_is_not_read_from_redis_when_its_block_lost_its_place() {
+        let (_container, conn) = start_redis().await;
+        let redis = RedisCache::new(conn, CHAIN_ID);
+        // As it comes from `newHeads`, so its transactions aren't known
+        let mut seen = settled_block(1, 100);
+        seen.json = None;
+        // Known only to another instance with the same Redis
+        let skipped = settled_block(2, 101);
+        let in_seen = tx_of(&seen, 0xaa);
+        let in_skipped = tx_of(&skipped, 0xbb);
+        for tx in [&in_seen, &in_skipped] {
+            redis.put_tx(tx, seen.timestamp).await;
+            redis.put_receipt(tx, Some(106)).await;
+        }
+        let caches = Caches::with_redis(Some(redis.clone()));
+        caches.cache(CacheTag::Latest, seen.clone());
+        assert!(caches.read_tx_by_hash(&in_seen.hash).await.is_some());
+
+        // Nothing tells which blocks are before it
+        caches.cache(CacheTag::Latest, settled_block(3, 102));
+
+        for tx in [&in_seen, &in_skipped] {
+            assert!(caches.read_tx_by_hash(&tx.hash).await.is_none());
+            assert!(caches.read_receipt_by_hash(&tx.hash).await.is_none());
+        }
+
+        let forked = Caches::with_redis(Some(redis));
+        forked.cache(CacheTag::Latest, seen.clone());
+        forked.drop_branch(&seen, 99);
+
+        assert!(forked.read_tx_by_hash(&in_seen.hash).await.is_none());
+    }
 }

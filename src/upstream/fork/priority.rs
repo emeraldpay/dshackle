@@ -195,7 +195,7 @@ impl PriorityForkChoice {
         let recognized_head = recognized.last().copied()?;
         let Some(current_head) = current.last().copied() else {
             tracing::warn!("Upstream block history is empty");
-            return Some(ForkStatus::Rejected { common: 0 });
+            return Some(ForkStatus::Rejected { common: None });
         };
         if recognized_head == current_head {
             return Some(ForkStatus::Equal);
@@ -210,14 +210,11 @@ impl PriorityForkChoice {
         }
         // A chain is kept contiguous, parent to child, so a block's height is
         // its distance from the last one. With no tracked block in common the
-        // fork point is below both windows, and genesis is the only block
-        // known to be shared.
+        // fork point is below both windows.
         let common = current
             .iter()
             .rposition(|b| recognized.contains(b))
-            .map_or(0, |pos| {
-                current_height.saturating_sub((current.len() - 1 - pos) as u64)
-            });
+            .map(|pos| current_height.saturating_sub((current.len() - 1 - pos) as u64));
         Some(ForkStatus::Rejected { common })
     }
 
@@ -411,7 +408,7 @@ mod tests {
             self.low(fork(1, 2));
             assert_eq!(
                 self.low(fork(1, 3)),
-                Some(ForkStatus::Rejected { common: 1 })
+                Some(ForkStatus::Rejected { common: Some(1) })
             );
             self
         }
@@ -466,7 +463,7 @@ mod tests {
             upstreams.low(fork(10, 31));
             assert_eq!(
                 upstreams.low(fork(10, 32)),
-                Some(ForkStatus::Rejected { common: 0 })
+                Some(ForkStatus::Rejected { common: None })
             );
         }
     }

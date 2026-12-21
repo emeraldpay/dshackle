@@ -15,17 +15,30 @@
 //! In-memory LRU cache mapping block hashes to their heights.
 //!
 //! This is the reverse of [`super::height_cache::HeightCache`] — useful for
-//! quick height lookups when only the block hash is known.
+//! quick height lookups when only the block hash is known. Together with the
+//! height it keeps the parent, so it's possible to go through a chain after the
+//! blocks themselves, which are much larger, are gone from the cache.
 
+use super::recent_entries;
 use crate::data::{BlockContainer, BlockId};
 use moka::sync::Cache;
 
-/// Default capacity — keeps up to 256 hash→height mappings.
-const DEFAULT_MAX_ENTRIES: u64 = 256;
+/// Default capacity. More than there are heights in
+/// [`super::height_cache::HeightCache`], because it's also for the blocks which
+/// aren't on the chain.
+const DEFAULT_MAX_ENTRIES: u64 = 1024;
+
+/// The place of a block.
+#[derive(Clone, Copy)]
+struct Position {
+    height: u64,
+    parent: Option<BlockId>,
+    replaced: bool,
+}
 
 /// LRU cache of `block hash → height` mappings.
 pub struct HeightByHashCache {
-    inner: Cache<BlockId, u64>,
+    inner: Cache<BlockId, Position>,
 }
 
 impl HeightByHashCache {
@@ -35,18 +48,54 @@ impl HeightByHashCache {
 
     pub fn with_capacity(max_entries: u64) -> Self {
         Self {
-            inner: Cache::new(max_entries),
+            inner: recent_entries(max_entries),
         }
     }
 
     /// Look up the height for a given block hash.
     pub fn get(&self, id: &BlockId) -> Option<u64> {
-        self.inner.get(id)
+        self.inner.get(id).map(|position| position.height)
     }
 
-    /// Record the hash→height mapping from a block.
+    /// The parent of the given block, unless the block came without it.
+    pub fn parent(&self, id: &BlockId) -> Option<BlockId> {
+        self.inner.get(id)?.parent
+    }
+
+    /// Record the place of a block.
     pub fn add(&self, block: &BlockContainer) {
-        self.inner.insert(block.hash, block.height);
+        let known = self.inner.get(&block.hash);
+        self.inner.insert(
+            block.hash,
+            Position {
+                height: block.height,
+                // The same block may come first in full, and then as a bare head
+                parent: block
+                    .parent_hash
+                    .or_else(|| known.and_then(|known| known.parent)),
+                replaced: known.is_some_and(|known| known.replaced),
+            },
+        );
+    }
+
+    /// Whether the block is known to be not on the chain. It's different from
+    /// just not knowing if it's there.
+    pub fn is_replaced(&self, id: &BlockId) -> bool {
+        self.inner.get(id).is_some_and(|position| position.replaced)
+    }
+
+    pub fn set_replaced(&self, id: &BlockId, replaced: bool) {
+        if let Some(position) = self.inner.get(id)
+            && position.replaced != replaced
+        {
+            self.inner.insert(
+                *id,
+                Position {
+                    replaced,
+                    ..position
+                },
+            );
+        }
     }
 }
 
@@ -83,5 +132,18 @@ mod tests {
         let cache = HeightByHashCache::new();
         let id = BlockId::from_bytes([0xff; 32]);
         assert!(cache.get(&id).is_none());
+    }
+
+    #[test]
+    fn bare_block_keeps_the_known_parent() {
+        let cache = HeightByHashCache::new();
+        let bare = make_block(1, 100);
+        let mut full = bare.clone();
+        full.parent_hash = Some(BlockId::from_bytes([7; 32]));
+
+        cache.add(&full);
+        cache.add(&bare);
+
+        assert_eq!(cache.parent(&bare.hash), full.parent_hash);
     }
 }

@@ -67,7 +67,15 @@ impl BitcoinReader {
             return Some(block);
         }
         let hash = self.fetch_block_hash(height).await?;
-        self.block_by_hash(&hash).await
+        let block = self.block_by_hash(&hash).await?;
+        // A block read by hash may be a replaced one, but this hash is what the
+        // chain has at the height. Though only as one of the nodes sees it.
+        if let Some(caches) = &self.caches
+            && let Some(typed) = caches.get_block_by_hash(&hash)
+        {
+            caches.memoize_if_continues(typed);
+        }
+        Some(block)
     }
 
     /// Read the block with the given `hash` (verbosity 1). Legacy
@@ -160,7 +168,10 @@ fn parse_btc_tx(txid: &TxId, raw_json: &str) -> Option<TxContainer> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache::CachingHead;
+    use crate::data::BlockContainer;
     use crate::jsonrpc::{JsonRpcRequest, JsonRpcResponse};
+    use crate::upstream::fork::ForkStatus;
     use crate::upstream::traits::UpstreamError;
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -288,6 +299,57 @@ mod tests {
         // Second read at the same height: served from cache, no upstream calls.
         reader.block_by_height(800_000).await.expect("cached read");
         assert_eq!(chain.call_count(), after_first, "expected a cache hit");
+    }
+
+    #[tokio::test]
+    async fn block_read_by_hash_is_not_used_for_its_height() {
+        let chain = Arc::new(FakeChain::new().with("getblock", block_json()));
+        let caches = Arc::new(Caches::new());
+        let reader = BitcoinReader::new(chain, Some(Arc::clone(&caches)));
+
+        reader
+            .block_by_hash(&BLOCK_HASH.parse().unwrap())
+            .await
+            .expect("block read");
+
+        assert_eq!(caches.get_hash_by_height(800_000), None);
+    }
+
+    fn head(hash_byte: u8, parent_byte: u8, height: u64) -> BlockContainer {
+        BlockContainer {
+            hash: BlockId::from_bytes([hash_byte; 32]),
+            height,
+            parent_hash: Some(BlockId::from_bytes([parent_byte; 32])),
+            total_difficulty: alloy::primitives::U256::ZERO,
+            timestamp: jiff::Timestamp::UNIX_EPOCH,
+            transaction_hashes: vec![],
+            json: None,
+            header_json: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn block_read_during_a_reorg_does_not_hide_the_replaced_ones() {
+        let caches = Arc::new(Caches::new());
+        let follow = CachingHead::new(Arc::clone(&caches), None);
+        follow.accept(&head(1, 0, 799_998), Some(ForkStatus::New));
+        follow.accept(&head(2, 1, 799_999), Some(ForkStatus::New));
+        // The node is already on the other branch
+        let mut new_block = block_json();
+        new_block["previousblockhash"] = json!(BlockId::from_bytes([0xb2; 32]).to_hex());
+        let chain = FakeChain::new()
+            .with("getblockhash", json!(BLOCK_HASH))
+            .with("getblock", new_block);
+        let reader = BitcoinReader::new(Arc::new(chain), Some(Arc::clone(&caches)));
+
+        reader.block_by_height(800_000).await.expect("block read");
+        let mut next = head(3, 0, 800_001);
+        next.parent_hash = Some(BLOCK_HASH.parse().unwrap());
+        follow.accept(&next, Some(ForkStatus::New));
+
+        assert_eq!(caches.get_hash_by_height(800_001), Some(next.hash));
+        assert_eq!(caches.get_hash_by_height(799_999), None);
+        assert_eq!(caches.get_hash_by_height(799_998), None);
     }
 
     #[tokio::test]
