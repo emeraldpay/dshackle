@@ -50,7 +50,7 @@ use block_by_hash::BlockByHashCache;
 pub use caching_head::CachingHead;
 pub use caching_upstream::CachingUpstream;
 pub use chain_index::{BlockRef, Suspension};
-use chain_index::{ChainIndex, ChainUpdate, REORG_DEPTH};
+use chain_index::{ChainIndex, ChainUpdate};
 pub use ethereum_codec::EthereumCacheCodec;
 use moka::policy::EvictionPolicy;
 use moka::sync::Cache;
@@ -197,7 +197,7 @@ impl Caches {
     /// the heights that may be replaced.
     pub fn missing_link(&self, head: &BlockContainer) -> Option<BlockRef> {
         let link = self.chain.missing_link(head)?;
-        let heights = head.height.saturating_sub(REORG_DEPTH)..=head.height;
+        let heights = ChainIndex::in_question(head);
         let may_be_replaced = |tx: &TxContainer| {
             self.chain
                 .actual_height(tx.block_hash, tx.height)
@@ -343,10 +343,16 @@ impl Caches {
     }
 
     /// Whether a transaction, or a receipt, is still where it was when cached.
-    /// The eviction isn't enough: it doesn't reach what only Redis has.
     fn is_current(&self, tx: &TxContainer) -> bool {
         !self.chain.contradicts(tx.block_hash, tx.height)
             && !self.chain.is_unsettled(tx.block_hash, tx.height)
+    }
+
+    /// Redis may have what was stored before the chain has changed, by this or
+    /// another instance, because it can't be evicted from there without knowing
+    /// the transactions. The memory has only what came after.
+    fn is_current_in_redis(&self, tx: &TxContainer) -> bool {
+        self.is_current(tx) && !self.chain.is_revised(tx.block_hash, tx.height)
     }
 
     // ─── Read-through readers (memory first, then Redis) ──────────────────
@@ -366,7 +372,7 @@ impl Caches {
             return Some(tx);
         }
         let tx = self.redis.as_ref()?.read_tx(id).await?;
-        self.is_current(&tx).then_some(tx)
+        self.is_current_in_redis(&tx).then_some(tx)
     }
 
     /// Look up a receipt by its transaction hash, falling back to Redis on a
@@ -376,13 +382,14 @@ impl Caches {
             return Some(receipt);
         }
         let receipt = self.redis.as_ref()?.read_receipt(id).await?;
-        self.is_current(&receipt).then_some(receipt)
+        self.is_current_in_redis(&receipt).then_some(receipt)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache::chain_index::REORG_DEPTH;
     use crate::data::TxId;
     use jiff::Timestamp;
     use std::sync::Arc;
@@ -606,6 +613,71 @@ mod tests {
             assert_eq!(caches.get_hash_by_height(block.height), Some(block.hash));
         }
         assert_eq!(caches.get_hash_by_height(104), None);
+        assert!(caches.get_tx_by_hash(&tx.hash).is_some());
+    }
+
+    #[test]
+    fn shorter_chain_drops_all_blocks_above() {
+        let chain = make_chain(10, 21);
+        let caches = with_chain(&chain);
+        let last = &chain[20];
+        let tx = make_tx(0xa1, last);
+        caches.cache_tx(CacheTag::Latest, tx.clone());
+
+        new_head(&caches, &make_block(50, 100));
+
+        for block in &chain[1..] {
+            assert_eq!(caches.get_hash_by_height(block.height), None);
+        }
+        assert!(caches.get_tx_by_hash(&tx.hash).is_none());
+    }
+
+    #[test]
+    fn shorter_chain_drops_blocks_above_the_skipped_ones() {
+        let chain = make_chain(10, 5);
+        let caches = with_chain(&chain[..2]);
+        // The blocks between the last one and the others are never seen
+        caches.chain.set_head(&chain[4]);
+        caches.chain.set_head(&chain[1]);
+
+        new_head(&caches, &make_block(50, 102));
+
+        assert_eq!(caches.get_hash_by_height(104), None);
+    }
+
+    #[test]
+    fn unrelated_block_far_above_does_not_continue_the_chain() {
+        let caches = with_chain(&make_chain(10, 1));
+
+        caches.memoize_if_continues(make_block(50, 100 + REORG_DEPTH + 1));
+
+        assert_eq!(caches.get_hash_by_height(100 + REORG_DEPTH + 1), None);
+    }
+
+    #[test]
+    fn late_response_with_a_dropped_block_is_not_cached() {
+        let chain = make_chain(10, 3);
+        let caches = with_chain(&chain);
+        caches.drop_branch(&chain[2], 100);
+        let tx = make_tx(0xa1, &chain[1]);
+
+        caches.cache_tx(CacheTag::Requested, tx.clone());
+
+        assert!(caches.get_tx_by_hash(&tx.hash).is_none());
+    }
+
+    #[test]
+    fn dropped_block_is_trusted_again_once_it_is_back_on_the_chain() {
+        let chain = make_chain(10, 3);
+        let caches = with_chain(&chain);
+        caches.drop_branch(&chain[2], 100);
+        for block in &chain[1..] {
+            caches.cache(CacheTag::Latest, block.clone());
+        }
+        let tx = make_tx(0xa1, &chain[1]);
+
+        caches.cache_tx(CacheTag::Requested, tx.clone());
+
         assert!(caches.get_tx_by_hash(&tx.hash).is_some());
     }
 

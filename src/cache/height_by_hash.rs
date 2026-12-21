@@ -23,14 +23,17 @@ use super::recent_entries;
 use crate::data::{BlockContainer, BlockId};
 use moka::sync::Cache;
 
-/// Default capacity — keeps up to 256 hash→height mappings.
-const DEFAULT_MAX_ENTRIES: u64 = 256;
+/// Default capacity. More than there are heights in
+/// [`super::height_cache::HeightCache`], because it's also for the blocks which
+/// aren't on the chain.
+const DEFAULT_MAX_ENTRIES: u64 = 1024;
 
 /// The place of a block.
 #[derive(Clone, Copy)]
 struct Position {
     height: u64,
     parent: Option<BlockId>,
+    replaced: bool,
 }
 
 /// LRU cache of `block hash → height` mappings.
@@ -61,15 +64,38 @@ impl HeightByHashCache {
 
     /// Record the place of a block.
     pub fn add(&self, block: &BlockContainer) {
-        // The same block may come first in full, and then as a bare head
-        let parent = block.parent_hash.or_else(|| self.parent(&block.hash));
+        let known = self.inner.get(&block.hash);
         self.inner.insert(
             block.hash,
             Position {
                 height: block.height,
-                parent,
+                // The same block may come first in full, and then as a bare head
+                parent: block
+                    .parent_hash
+                    .or_else(|| known.and_then(|known| known.parent)),
+                replaced: known.is_some_and(|known| known.replaced),
             },
         );
+    }
+
+    /// Whether the block is known to be not on the chain. It's different from
+    /// just not knowing if it's there.
+    pub fn is_replaced(&self, id: &BlockId) -> bool {
+        self.inner.get(id).is_some_and(|position| position.replaced)
+    }
+
+    pub fn set_replaced(&self, id: &BlockId, replaced: bool) {
+        if let Some(position) = self.inner.get(id)
+            && position.replaced != replaced
+        {
+            self.inner.insert(
+                *id,
+                Position {
+                    replaced,
+                    ..position
+                },
+            );
+        }
     }
 }
 

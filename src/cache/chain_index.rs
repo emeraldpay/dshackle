@@ -83,9 +83,20 @@ impl ChainIndex {
     /// Whether the location of some data, `block` at `height`, is not the one on
     /// the chain. A location the index knows nothing about is not contradicted.
     pub fn contradicts(&self, block: Option<BlockId>, height: Option<u64>) -> bool {
+        let actual = self
+            .actual_height(block, height)
+            .and_then(|height| self.by_height.get(height));
+        match actual {
+            Some(actual) => Some(actual) != block,
+            None => block.is_some_and(|id| self.positions.is_replaced(&id)),
+        }
+    }
+
+    /// Whether what was stored for the location before now can't be trusted,
+    /// because the chain has changed there, and it's not known how.
+    pub fn is_revised(&self, block: Option<BlockId>, height: Option<u64>) -> bool {
         self.actual_height(block, height)
-            .and_then(|height| self.by_height.get(height))
-            .is_some_and(|actual| Some(actual) != block)
+            .is_some_and(|height| self.by_height.is_revised(height))
     }
 
     /// Whether the location is one of those being verified now.
@@ -130,8 +141,18 @@ impl ChainIndex {
         if self.by_height.get(block.height).is_none()
             && self.parent_of_next(block.height) == Some(block.hash)
         {
-            self.by_height.set(block.height, block.hash);
+            self.place(block.height, block.hash);
         }
+    }
+
+    /// Put a block on the chain, and return the one it replaced there.
+    fn place(&self, height: u64, hash: BlockId) -> Option<BlockId> {
+        let replaced = self.by_height.set(height, hash);
+        self.positions.set_replaced(&hash, false);
+        if let Some(replaced) = replaced {
+            self.positions.set_replaced(&replaced, true);
+        }
+        replaced
     }
 
     /// The `head` is on the chain, and so are its ancestors; whatever else is
@@ -175,7 +196,8 @@ impl ChainIndex {
                 .known_at(parent, height)
                 .and_then(|id| self.positions.parent(&id));
         }
-        true
+        // The known blocks, if any, are too far to tell how they are related
+        self.by_height.highest().is_none()
     }
 
     /// A reorg may replace several blocks, but not each of the new ones is
@@ -186,8 +208,9 @@ impl ChainIndex {
         if self.by_height.get(head.height) == Some(head.hash) {
             return ChainUpdate::default();
         }
-        let replaced = self.by_height.set(head.height, head.hash);
+        let replaced = self.place(head.height, head.hash);
         let mut dropped: Vec<BlockId> = replaced.into_iter().collect();
+        let mut is_other_chain = replaced.is_some();
 
         let mut lowest = head.height;
         let mut parent = self.positions.parent(&head.hash);
@@ -198,26 +221,46 @@ impl ChainIndex {
             }
             lowest = height;
             let ancestor = self.known_at(parent, height);
-            dropped.extend(match ancestor {
-                Some(id) => self.by_height.set(height, id),
-                None => self.by_height.forget(height),
-            });
+            let previous = match ancestor {
+                Some(id) => self.place(height, id),
+                None => self.by_height.revise(height),
+            };
+            if let Some(previous) = previous {
+                dropped.push(previous);
+                // Without the parent it's only not known if it's still there
+                if parent.is_some() {
+                    self.positions.set_replaced(&previous, true);
+                    is_other_chain = true;
+                }
+            }
             parent = ancestor.and_then(|id| self.positions.parent(&id));
         }
 
         // The new chain may be shorter, at least for now. But a block above is
         // not a sign of it on its own, because upstreams go at a different pace.
         // So it has to be known that the blocks there are of another chain.
-        let mut highest = head.height;
         let is_shorter = match self.parent_of_next(head.height) {
             Some(parent) => parent != head.hash,
-            None => replaced.is_some(),
+            None => is_other_chain,
         };
-        if is_shorter {
-            for height in (1..=REORG_DEPTH).filter_map(|i| head.height.checked_add(i)) {
-                dropped.extend(self.by_height.forget(height));
-                highest = height;
+        let above = if is_shorter {
+            self.by_height.known_above(head.height)
+        } else {
+            Vec::new()
+        };
+        let mut highest = head.height;
+        if let Some(top) = above.iter().max() {
+            for height in &above {
+                if let Some(id) = self.by_height.revise(*height) {
+                    self.positions.set_replaced(&id, true);
+                    dropped.push(id);
+                }
             }
+            // Including the ones that were skipped
+            for height in heights_above(head.height).take_while(|height| height < top) {
+                self.by_height.revise(height);
+            }
+            highest = u64::MAX;
         }
 
         let revised = lowest..=highest;
@@ -247,7 +290,9 @@ impl ChainIndex {
             height: tip.height,
         });
         while let Some(block) = next.filter(|block| block.height > common) {
-            if self.by_height.remove(block.height, &block.hash) {
+            self.positions.set_replaced(&block.hash, true);
+            if self.by_height.get(block.height) == Some(block.hash) {
+                self.by_height.revise(block.height);
                 dropped.push(block.hash);
             }
             lowest = block.height;
@@ -299,11 +344,17 @@ impl ChainIndex {
         None
     }
 
-    /// Don't answer for the heights the `head` may have replaced for as long as
-    /// the returned value exists. It's for the time it takes to find out if it
-    /// did.
+    /// The heights where the blocks may be replaced because of the `head`,
+    /// including everything above it, as it may be a step back.
+    pub fn in_question(head: &BlockContainer) -> RangeInclusive<u64> {
+        head.height.saturating_sub(REORG_DEPTH)..=u64::MAX
+    }
+
+    /// Don't answer for the heights [in question](Self::in_question) for as long
+    /// as the returned value exists. It's for the time it takes to find out if
+    /// the blocks there are replaced.
     pub fn suspend(&self, head: &BlockContainer) -> Suspension<'_> {
-        let heights = head.height.saturating_sub(REORG_DEPTH)..=head.height;
+        let heights = Self::in_question(head);
         self.suspended.write().unwrap().push(heights.clone());
         Suspension {
             index: self,
@@ -348,4 +399,8 @@ impl Drop for Suspension<'_> {
 /// highest.
 fn heights_below(height: u64) -> impl Iterator<Item = u64> {
     (height.saturating_sub(REORG_DEPTH)..height).rev()
+}
+
+fn heights_above(height: u64) -> impl Iterator<Item = u64> {
+    (1..=REORG_DEPTH).filter_map(move |i| height.checked_add(i))
 }

@@ -351,6 +351,33 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn cache_does_not_answer_for_blocks_above_the_head_that_stepped_back() {
+        let old = Chain::new(1).grow(100, 4);
+        let new = old.fork_at(101, 2).grow(101, 2);
+        let source = StoredBlocks::with(&[&old, &new]).answering_after(Duration::from_millis(500));
+        let gaps = Gaps::new(source);
+        for block in &old.blocks {
+            gaps.caching.accept(block, Some(ForkStatus::New));
+        }
+        let last = &old.blocks[3];
+        let tx = gaps.tx(1, last);
+        gaps.tx(2, &old.blocks[1]);
+
+        let during = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            (
+                gaps.caches.get_tx_by_hash(&tx),
+                gaps.caches.get_hash_by_height(last.height),
+            )
+        };
+        let (_, during) = tokio::join!(gaps.head(&new.blocks[2]), during);
+
+        assert_eq!(during, (None, None));
+        assert!(gaps.caches.get_tx_by_hash(&tx).is_none());
+        assert_eq!(gaps.caches.get_hash_by_height(last.height), None);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn slow_source_does_not_hold_the_head_back() {
         let chain = Chain::new(1).grow(100, 3);
         let source = StoredBlocks::of(&chain).answering_after(Duration::from_secs(60));

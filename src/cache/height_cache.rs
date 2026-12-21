@@ -25,12 +25,28 @@ use moka::sync::Cache;
 /// Default capacity — keeps mappings for up to 512 recent heights.
 const DEFAULT_MAX_HEIGHTS: u64 = 512;
 
+#[derive(Clone, Copy)]
+enum Slot {
+    Block(BlockId),
+    /// Whatever was there may be replaced, and it's unknown with what.
+    Revised,
+}
+
+impl Slot {
+    fn block(self) -> Option<BlockId> {
+        match self {
+            Slot::Block(hash) => Some(hash),
+            Slot::Revised => None,
+        }
+    }
+}
+
 /// LRU cache of `height → block hash` mappings.
 ///
 /// Detects chain reorganizations: when a block is inserted at a height that
 /// already had a different hash, the old hash is returned.
 pub struct HeightCache {
-    inner: Cache<u64, BlockId>,
+    inner: Cache<u64, Slot>,
 }
 
 impl HeightCache {
@@ -46,12 +62,25 @@ impl HeightCache {
 
     /// Look up the block hash at the given height.
     pub fn get(&self, height: u64) -> Option<BlockId> {
-        self.inner.get(&height)
+        self.inner.get(&height)?.block()
+    }
+
+    /// The heights with a known block, in no particular order.
+    fn known(&self) -> impl Iterator<Item = u64> + '_ {
+        self.inner
+            .iter()
+            .filter(|(_, slot)| slot.block().is_some())
+            .map(|(height, _)| *height)
     }
 
     /// The highest known height.
     pub fn highest(&self) -> Option<u64> {
-        self.inner.iter().map(|(height, _)| *height).max()
+        self.known().max()
+    }
+
+    /// All known heights above the given one.
+    pub fn known_above(&self, height: u64) -> Vec<u64> {
+        self.known().filter(|known| *known > height).collect()
     }
 
     /// Record which block is at the height.
@@ -60,24 +89,22 @@ impl HeightCache {
     /// new one — this signals a reorg and lets the caller evict the replaced
     /// block.
     pub fn set(&self, height: u64, hash: BlockId) -> Option<BlockId> {
-        let previous = self.inner.get(&height);
-        self.inner.insert(height, hash);
+        let previous = self.get(height);
+        self.inner.insert(height, Slot::Block(hash));
         previous.filter(|previous| *previous != hash)
     }
 
-    /// Forget the block at the height, whichever it is, and return it.
-    pub fn forget(&self, height: u64) -> Option<BlockId> {
-        self.inner.remove(&height)
+    /// Forget the block at the height, whichever it is, and return it. The
+    /// height is [revised](Self::is_revised) then.
+    pub fn revise(&self, height: u64) -> Option<BlockId> {
+        let previous = self.get(height);
+        self.inner.insert(height, Slot::Revised);
+        previous
     }
 
-    /// Forget the block at the height, but only if it's the given one. Returns
-    /// whether it was.
-    pub fn remove(&self, height: u64, hash: &BlockId) -> bool {
-        let mapped = self.inner.get(&height) == Some(*hash);
-        if mapped {
-            self.inner.invalidate(&height);
-        }
-        mapped
+    /// Whether the height lost its block, and there is no other known yet.
+    pub fn is_revised(&self, height: u64) -> bool {
+        matches!(self.inner.get(&height), Some(Slot::Revised))
     }
 }
 
