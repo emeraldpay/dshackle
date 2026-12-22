@@ -25,6 +25,7 @@ use crate::upstream::id::UpstreamId;
 use crate::upstream::pause::PauseHandle;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
+use tokio::sync::Notify;
 
 /// Delay between adding pool connections, matching the legacy `SCHEDULE_GROW`.
 const POOL_GROW_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
@@ -45,11 +46,13 @@ pub(super) struct WsConnectionPool {
 
 impl WsConnectionPool {
     /// Create a pool and start growing connections in the background.
+    /// `on_connect` is signalled each time any of them is established.
     pub(super) fn start(
         upstream_id: UpstreamId,
         ws_target: WsTarget,
         target: u32,
         pause: PauseHandle,
+        on_connect: Arc<Notify>,
     ) -> Arc<Self> {
         let pool = Arc::new(Self {
             connections: RwLock::new(Vec::with_capacity(target as usize)),
@@ -65,7 +68,15 @@ impl WsConnectionPool {
 
         let pool_clone = Arc::clone(&pool);
         tokio::spawn(async move {
-            grow_pool(pool_clone, upstream_id, ws_target, target, pause).await;
+            grow_pool(
+                pool_clone,
+                upstream_id,
+                ws_target,
+                target,
+                pause,
+                on_connect,
+            )
+            .await;
         });
 
         pool
@@ -109,6 +120,7 @@ async fn grow_pool(
     ws_target: WsTarget,
     target: u32,
     pause: PauseHandle,
+    on_connect: Arc<Notify>,
 ) {
     for i in 0..target {
         let label = if target == 1 {
@@ -117,7 +129,12 @@ async fn grow_pool(
             format!("Upstream {upstream_id}/{}", i + 1)
         };
 
-        let conn = Arc::new(WsConnection::new(label, ws_target.clone(), pause.clone()));
+        let conn = Arc::new(WsConnection::new(
+            label,
+            ws_target.clone(),
+            pause.clone(),
+            Arc::clone(&on_connect),
+        ));
         {
             let mut conns = pool.connections.write().expect("connections lock poisoned");
             conns.push(conn);

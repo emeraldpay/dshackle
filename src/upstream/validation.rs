@@ -31,6 +31,7 @@ use crate::upstream::availability::UpstreamAvailability;
 use crate::upstream::traits::RpcUpstream;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Notify;
 
 /// Chain-specific validation probes for a single upstream.
 #[async_trait::async_trait]
@@ -43,15 +44,24 @@ pub trait UpstreamValidator: Send + Sync {
 ///
 /// The first round runs immediately, so a broken upstream is taken out of
 /// rotation at startup instead of one interval later.
+///
+/// `recheck` asks for a round ahead of the schedule. An upstream reached only
+/// by WebSocket fails any round made without a connection, the first one
+/// usually included, and shouldn't stay out of rotation for the rest of the
+/// interval once it's connected.
 pub fn start_validation(
     upstream: Arc<dyn RpcUpstream>,
     validator: Box<dyn UpstreamValidator>,
     interval: Duration,
+    recheck: Arc<Notify>,
 ) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
         loop {
-            ticker.tick().await;
+            tokio::select! {
+                _ = ticker.tick() => {}
+                _ = recheck.notified() => {}
+            }
             let status = validator.validate(upstream.as_ref()).await;
             let state = upstream.state();
             if status != state.validation() {
@@ -110,6 +120,7 @@ mod tests {
     use crate::upstream::id::UpstreamId;
     use crate::upstream::state::UpstreamState;
     use crate::upstream::traits::UpstreamError;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// Always answers with the configured availability.
     struct FixedValidator(UpstreamAvailability);
@@ -157,6 +168,7 @@ mod tests {
             Arc::clone(&upstream) as Arc<dyn RpcUpstream>,
             Box::new(FixedValidator(UpstreamAvailability::Unavailable)),
             Duration::from_secs(3600),
+            Arc::default(),
         );
 
         // The first round runs immediately
@@ -165,5 +177,40 @@ mod tests {
             upstream.state.availability(),
             UpstreamAvailability::Unavailable
         );
+    }
+
+    /// Fails the first round, and passes all others.
+    struct RecoveringValidator(AtomicBool);
+
+    #[async_trait::async_trait]
+    impl UpstreamValidator for RecoveringValidator {
+        async fn validate(&self, _: &dyn RpcUpstream) -> UpstreamAvailability {
+            if self.0.swap(true, Ordering::Relaxed) {
+                UpstreamAvailability::Ok
+            } else {
+                UpstreamAvailability::Unavailable
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn recheck_clears_failure_before_next_interval() {
+        let state = Arc::new(UpstreamState::new());
+        let recheck = Arc::new(Notify::new());
+        start_validation(
+            Arc::new(StubUpstream {
+                state: Arc::clone(&state),
+            }),
+            Box::new(RecoveringValidator(AtomicBool::new(false))),
+            Duration::from_secs(3600),
+            Arc::clone(&recheck),
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(state.availability(), UpstreamAvailability::Unavailable);
+
+        recheck.notify_one();
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(state.availability(), UpstreamAvailability::Ok);
     }
 }
