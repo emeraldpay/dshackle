@@ -334,6 +334,11 @@ impl UpstreamManager {
                         }
                     };
 
+                    let recheck = ws_upstream
+                        .as_ref()
+                        .map(|ws| ws.on_connect())
+                        .unwrap_or_default();
+
                     // Metering and request logging sit directly above each
                     // transport, so requests are attributed to the connection
                     // that carried them even when the WS/HTTP switch picks
@@ -412,6 +417,7 @@ impl UpstreamManager {
                             Arc::clone(&reader),
                             Box::new(EthereumValidator::new(chain, options.clone())),
                             options.validation_interval,
+                            recheck,
                         );
                     }
 
@@ -592,6 +598,8 @@ impl UpstreamManager {
                             Arc::clone(&reader),
                             Box::new(BitcoinValidator::new(options.clone())),
                             options.validation_interval,
+                            // HTTP has no connection to wait for
+                            Arc::default(),
                         );
                     }
 

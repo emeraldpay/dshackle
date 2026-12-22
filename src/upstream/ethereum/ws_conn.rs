@@ -33,7 +33,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_tungstenite::tungstenite;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
@@ -138,13 +138,21 @@ struct WsConnectionInner {
     next_id: AtomicU32,
     /// Whether this connection is currently established and ready.
     connected: AtomicBool,
+    /// Signalled every time the connection gets established.
+    on_connect: Arc<Notify>,
 }
 
 impl WsConnection {
     /// Create a new WS connection and start its background reconnection loop.
     /// `pause` takes the whole upstream out of rotation when the endpoint
     /// refuses the connection itself (e.g. a provider's 429 on the handshake).
-    pub(super) fn new(label: String, target: WsTarget, pause: PauseHandle) -> Self {
+    /// `on_connect` is signalled each time the connection is established.
+    pub(super) fn new(
+        label: String,
+        target: WsTarget,
+        pause: PauseHandle,
+        on_connect: Arc<Notify>,
+    ) -> Self {
         let (outgoing_tx, outgoing_rx) = mpsc::channel::<Outgoing>(256);
 
         let inner = Arc::new(WsConnectionInner {
@@ -154,6 +162,7 @@ impl WsConnection {
             generation: AtomicU64::new(0),
             next_id: AtomicU32::new(IDS_START),
             connected: AtomicBool::new(false),
+            on_connect,
         });
 
         let call_timeout = target.call_timeout;
@@ -175,7 +184,8 @@ impl WsConnection {
         self.inner.connected.load(Ordering::Relaxed)
     }
 
-    /// Execute a JSON-RPC request over this connection.
+    /// Execute a JSON-RPC request over this connection. Fails right away when
+    /// it's not established, instead of waiting for the reconnect.
     pub(super) async fn call(
         &self,
         request: &JsonRpcRequest,
@@ -184,6 +194,12 @@ impl WsConnection {
     }
 
     /// Makes the call, also telling which connection generation answered it.
+    ///
+    /// Without a connection the request isn't queued for the next one: the
+    /// reconnect may be minutes away, while the caller could be using the HTTP
+    /// endpoint or another upstream. A queued `eth_subscribe` could even go out
+    /// after its caller gave up, and the node would serve a subscription nobody
+    /// holds or can cancel.
     async fn exchange(
         &self,
         request: &JsonRpcRequest,
@@ -196,6 +212,11 @@ impl WsConnection {
         // Register before sending so the read loop can route even very fast responses.
         let generation = {
             let mut pending = self.inner.pending.lock().expect("pending lock poisoned");
+            if !self.is_connected() {
+                return Err(UpstreamError::Transport(
+                    "WebSocket is not connected".into(),
+                ));
+            }
             pending.insert(internal_id, tx);
             self.inner.generation.load(Ordering::Relaxed)
         };
@@ -256,14 +277,6 @@ impl WsConnection {
     ///
     /// The subscription is tied to this connection and ends when it drops.
     pub(super) async fn subscribe(&self, topic: &str) -> Result<WsSubscription, UpstreamError> {
-        // There is no connection to tie the subscription to, and waiting for
-        // one risks the request going out only after this caller gave up —
-        // the node would then serve a subscription nobody holds or can cancel.
-        if !self.is_connected() {
-            return Err(UpstreamError::Transport(
-                "WebSocket is not connected".into(),
-            ));
-        }
         let request = JsonRpcRequest::new(0, "eth_subscribe".into(), serde_json::json!([topic]));
         let (generation, response) = self.exchange(&request).await?;
 
@@ -463,6 +476,7 @@ async fn connect_and_run(
     })?;
 
     state.connected.store(true, Ordering::Relaxed);
+    state.on_connect.notify_one();
     tracing::info!("{label}: WebSocket connected");
 
     let (mut ws_write, mut ws_read) = ws_stream.split();
@@ -672,29 +686,21 @@ mod tests {
         )
     }
 
-    /// With the connection never established the response can't arrive, so the
-    /// call must fail at the configured `call_timeout` (`options.timeout`)
-    /// instead of waiting forever.
+    /// A connected node that never answers must fail the call at the
+    /// configured `call_timeout` (`options.timeout`), not hold it forever.
     #[tokio::test]
     async fn call_times_out_at_configured_timeout() {
-        let target = WsTarget {
-            // Nothing listens here; the background loop keeps retrying while
-            // the call sits in the outgoing buffer.
-            url: "ws://127.0.0.1:1/".to_string(),
-            origin: None,
-            basic_auth: None,
-            call_timeout: std::time::Duration::from_millis(200),
-            frame_size: None,
-            msg_size: None,
-        };
-        let conn = WsConnection::new("test".to_string(), target, test_pause());
+        let conn = connected(serve_silent_node().await).await;
 
         let request = JsonRpcRequest::new(1, "eth_blockNumber".into(), serde_json::json!([]));
-        let started = std::time::Instant::now();
-        let result = conn.call(&request).await;
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), conn.call(&request))
+            .await
+            .expect("failed by its own timeout");
 
-        assert!(matches!(result, Err(UpstreamError::Transport(_))));
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(
+            matches!(&result, Err(UpstreamError::Transport(m)) if m.contains("timeout")),
+            "{result:?}"
+        );
     }
 
     #[test]
@@ -741,8 +747,6 @@ mod tests {
         );
     }
 
-    /// A WS server that answers the first JSON-RPC request with a response
-    /// padded to roughly 200 KB, so tests can steer it across a size limit.
     /// A WS endpoint that refuses every handshake with the given HTTP status.
     async fn serve_refusing_handshake(status_line: &'static str) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -781,7 +785,7 @@ mod tests {
         let state = Arc::new(UpstreamState::new());
         let pause = PauseHandle::new(crate::upstream::id::stub_id().clone(), Arc::clone(&state));
 
-        let _conn = WsConnection::new("test".to_string(), target_at(url), pause);
+        let _conn = WsConnection::new("test".to_string(), target_at(url), pause, Arc::default());
 
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while state.availability() != UpstreamAvailability::Unavailable {
@@ -800,13 +804,27 @@ mod tests {
         let state = Arc::new(UpstreamState::new());
         let pause = PauseHandle::new(crate::upstream::id::stub_id().clone(), Arc::clone(&state));
 
-        let _conn = WsConnection::new("test".to_string(), target_at(url), pause);
+        let _conn = WsConnection::new("test".to_string(), target_at(url), pause, Arc::default());
         // Covers the first attempt and the first reconnect (100ms backoff).
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
         assert_eq!(state.availability(), UpstreamAvailability::Ok);
     }
 
+    /// A node that accepts the connection but answers nothing.
+    async fn serve_silent_node() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(_)) = ws.next().await {}
+        });
+        url
+    }
+
+    /// A WS server that answers the first JSON-RPC request with a response
+    /// padded to roughly 200 KB, so tests can steer it across a size limit.
     async fn serve_one_oversized_response() -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}/", listener.local_addr().unwrap());
@@ -830,8 +848,12 @@ mod tests {
         url
     }
 
-    async fn connected(node: &StubNode) -> WsConnection {
-        let conn = WsConnection::new("test".to_string(), target_at(node.url()), test_pause());
+    async fn connected(url: String) -> WsConnection {
+        connected_to(target_at(url)).await
+    }
+
+    async fn connected_to(target: WsTarget) -> WsConnection {
+        let conn = WsConnection::new("test".to_string(), target, test_pause(), Arc::default());
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while !conn.is_connected() {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -871,7 +893,7 @@ mod tests {
     #[tokio::test]
     async fn subscription_receives_node_notifications() {
         let node = StubNode::start().await;
-        let conn = connected(&node).await;
+        let conn = connected(node.url()).await;
 
         let mut subscription = conn.subscribe("newHeads").await.unwrap();
         node.notify(serde_json::json!({"number": "0x1"}));
@@ -883,7 +905,7 @@ mod tests {
     #[tokio::test]
     async fn dropped_subscription_is_cancelled_on_node() {
         let node = StubNode::start().await;
-        let conn = connected(&node).await;
+        let conn = connected(node.url()).await;
 
         let subscription = conn.subscribe("newHeads").await.unwrap();
         drop(subscription);
@@ -901,7 +923,7 @@ mod tests {
     #[tokio::test]
     async fn subscription_of_lost_connection_is_not_cancelled() {
         let node = StubNode::start().await;
-        let conn = connected(&node).await;
+        let conn = connected(node.url()).await;
 
         let mut stale = conn.subscribe("newHeads").await.unwrap();
         node.disconnect();
@@ -937,10 +959,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn call_fails_right_away_while_disconnected() {
+        let mut target = target_at("ws://127.0.0.1:1/".to_string());
+        target.call_timeout = std::time::Duration::from_secs(60);
+        let conn = WsConnection::new("test".to_string(), target, test_pause(), Arc::default());
+        // By now several reconnects have failed, and the next one is over a
+        // second away: it must not be what ends the call.
+        tokio::time::sleep(std::time::Duration::from_millis(1_700)).await;
+
+        let request = JsonRpcRequest::new(1, "eth_blockNumber".into(), serde_json::json!([]));
+        let result =
+            tokio::time::timeout(std::time::Duration::from_millis(500), conn.call(&request))
+                .await
+                .expect("no waiting for the reconnect");
+
+        assert!(matches!(result, Err(UpstreamError::Transport(_))));
+    }
+
+    #[tokio::test]
     async fn subscribe_fails_right_away_while_disconnected() {
         let mut target = target_at("ws://127.0.0.1:1/".to_string());
         target.call_timeout = std::time::Duration::from_secs(60);
-        let conn = WsConnection::new("test".to_string(), target, test_pause());
+        let conn = WsConnection::new("test".to_string(), target, test_pause(), Arc::default());
 
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(1),
@@ -968,7 +1008,7 @@ mod tests {
                 frame_size: None,
                 msg_size,
             };
-            let conn = WsConnection::new("test".to_string(), target, test_pause());
+            let conn = connected_to(target).await;
             let request =
                 JsonRpcRequest::new(1, "eth_getBlockByNumber".into(), serde_json::json!([]));
             let result = conn.call(&request).await;

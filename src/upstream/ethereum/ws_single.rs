@@ -33,6 +33,7 @@ use crate::upstream::pause::PauseHandle;
 use crate::upstream::state::UpstreamState;
 use crate::upstream::traits::{RpcUpstream, UpstreamError};
 use std::sync::Arc;
+use tokio::sync::Notify;
 
 /// An Ethereum upstream node accessed over WebSocket JSON-RPC.
 ///
@@ -44,6 +45,7 @@ pub struct EthereumWsUpstream {
     pool: Arc<WsConnectionPool>,
     head: Arc<CurrentHead>,
     upstream_state: Arc<UpstreamState>,
+    on_connect: Arc<Notify>,
 }
 
 impl EthereumWsUpstream {
@@ -63,14 +65,28 @@ impl EthereumWsUpstream {
         upstream_state: Arc<UpstreamState>,
     ) -> Self {
         let pause = PauseHandle::new(id.clone(), Arc::clone(&upstream_state));
-        let pool = WsConnectionPool::start(id.clone(), target, connections.max(1), pause);
+        let on_connect = Arc::new(Notify::new());
+        let pool = WsConnectionPool::start(
+            id.clone(),
+            target,
+            connections.max(1),
+            pause,
+            Arc::clone(&on_connect),
+        );
         let head = Arc::new(CurrentHead::new());
         Self {
             id,
             pool,
             head,
             upstream_state,
+            on_connect,
         }
+    }
+
+    /// Signalled each time a connection to the node is established, for those
+    /// who can do nothing useful without one. Has room for a single waiter.
+    pub fn on_connect(&self) -> Arc<Notify> {
+        Arc::clone(&self.on_connect)
     }
 
     /// Shared reference to this upstream's head height tracker.
