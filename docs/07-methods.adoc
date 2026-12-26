@@ -269,7 +269,7 @@ Where:
 - `reorg` - number of reorganized blocks, if reorg happened
 
 The stream starts with the current head and then goes block by block: each block is a child of the previous one, without gaps or reorgs.
-This is done on a best effort basis for up to 16 recent blocks: a deeper reorg, or a block no upstream can provide in time, produces a gap.
+This is done on a best effort basis for a limited number of recent blocks: a deeper reorg, or a block no upstream can provide in time, produces a gap.
 
 === SubscribeBalance or GetBalance
 
@@ -354,7 +354,7 @@ Where:
 * `AVG_MIDDLE` - average over the transactions in the middle
 * `AVG_TOP` - average over the first transactions
 * `MIN_ALWAYS` - minimal fee that would be accepted by all of these blocks
-- `blocks` - how many blocks to use, up to 256 for Ethereum and 6 for Bitcoin
+- `blocks` - how many of the latest blocks to use. The server limits it, and the limit for Bitcoin is much lower than for Ethereum
 
 .Response
 [source,proto]
