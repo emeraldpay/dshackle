@@ -92,8 +92,8 @@ jobs:
           VERSION="${RELEASE#v}"
           tags=(snapshot "$VERSION")
           # a pre-release (ex. 1.2.3-rc.1) must not replace the image of a stable version
-          if [[ "$VERSION" =~ ^([0-9]+\.[0-9]+)\.[0-9]+$ ]]; then
-            tags+=("${BASH_REMATCH[1]}" latest)
+          if [[ "${{ github.event.release.prerelease }}" != "true" && "$VERSION" =~ ^([0-9]+\.[0-9]+)\.[0-9]+$ ]]; then
+            tags+=("${BASH_REMATCH[1]}")
           fi
           echo "tags=${tags[*]}" >> "$GITHUB_OUTPUT"
 
