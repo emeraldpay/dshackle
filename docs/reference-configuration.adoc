@@ -398,10 +398,6 @@ proxy:
 | `8080`
 | Port to bind HTTP server
 
-| `preserve-batch-order`
-| `false`
-| Should proxy preserve request-response correspondence when sending batch request via http
-
 | `websocket`
 | `true`
 | Enable WebSocket Proxy
@@ -765,7 +761,8 @@ configuration, and may be omitted for most of the situations.
 
 | `id`
 | yes
-| Per-cluster identifier of an upstream
+| Per-cluster identifier of an upstream.
+At least 3 characters: letters, digits, `-` or `_`. It must start with a letter, and end with a letter or a digit.
 
 | `blockchain`
 | yes
@@ -1055,7 +1052,8 @@ Its blockchains are added as soon as it connects.
 
 | `id`
 | yes
-| Per-cluster identifier of an upstream
+| Per-cluster identifier of an upstream.
+At least 3 characters: letters, digits, `-` or `_`. It must start with a letter, and end with a letter or a digit.
 
 | `blockchain` or `blockchains`
 | no

@@ -17,15 +17,13 @@ Those protocols can be configures with additional security, TLS and authenticati
 
 - `ethereum`, `eth`
 - `ethereum-classic`, `etc`
-- `polygon`, `matic`
-- `holesky` (Testnet)
 - `sepolia` (Testnet)
 - `hoodi` (Testnet)
 
 === Bitcoin
 
 - `bitcoin`
-- `bitcoin-testnet-v3` (Testnet, Deprecated)
+- `bitcoin-testnet` (Testnet, Deprecated)
 - `bitcoin-testnet-v4` (Testnet)
 
 === Notes on upstream configuration

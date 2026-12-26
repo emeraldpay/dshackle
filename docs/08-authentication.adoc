@@ -136,10 +136,9 @@ certificate as described below
 
 [source,yaml]
 ----
-version: v1
 cluster:
   upstreams:
-    - id: ds
+    - id: dshackle-1
       connection:
         dshackle:
           url: https://127.0.0.1:2449

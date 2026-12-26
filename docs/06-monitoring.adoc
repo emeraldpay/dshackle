@@ -175,6 +175,12 @@ So it may be after the `request.start` time.
 - `queueTime` - the time between _start_ and _execute_ moments, in milliseconds
 - `requestTime` - the time between _execute_ and _complete_ moments, in milliseconds
 
+== Application Log
+
+Dshackle writes its own log to the standard output, with the level `INFO` by default.
+To change it use the environment variable `RUST_LOG` with the name of the module, for example `RUST_LOG=dshackle=debug`.
+A level without a name, such as `RUST_LOG=debug`, has no effect.
+
 == Prometheus Metrics
 
 By default, Dshackle provides Prometheus metrics on `http://127.0.0.1:8081/metrics`.

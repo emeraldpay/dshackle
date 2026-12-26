@@ -13,7 +13,7 @@ Example use cases:
 - Query for a _transaction_ (block, etc) tries to find it on different nodes and/or retry until it's found or there is
 a consistent answer from upstreams
 - Getting _nonce_ to send a transaction makes sure it's larges value over several nodes
-- Sending _transaction_ distributes it to several nodes in parallel
+- Sending _transaction_ distributes it to several nodes
 
 Availability and fault tolerance:
 
