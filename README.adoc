@@ -5,7 +5,7 @@ ifdef::env-github[]
 endif::[]
 :version: 0.18.0
 :version-short: 0.18
-:link-docs: https://github.com/emeraldpay/dshackle/tree/release/v{version-short}/docs
+:link-docs: https://github.com/emeraldpay/dshackle/tree/v{version}/docs
 
 image:https://github.com/emeraldpay/dshackle/workflows/Tests/badge.svg["Unit Tests"]
 image:https://codecov.io/gh/emeraldpay/dshackle/branch/master/graph/badge.svg["Codecov",link="https://codecov.io/gh/emeraldpay/dshackle"]
@@ -59,6 +59,7 @@ Create file `dshackle.yaml` with the following content:
 [source,yaml]
 ----
 version: v1
+host: 0.0.0.0
 port: 2449
 tls:
   enabled: false
@@ -142,7 +143,7 @@ docker run -p 2449:2449 -p 8545:8545 -v $(pwd):/etc/dshackle -e "INFURA_USER=$IN
 ----
 
 Now it listens on port 2449 at the localhost and can be connected from any gRPC compatible client.
-Tools such as https://github.com/fullstorydev/grpcurl[gRPCurl] can automatically parse protobuf definitions and connect to it (actual Protobuf sources are located in a separate repository which you can find at https://github.com/emeraldpay/proto)
+Tools such as https://github.com/fullstorydev/grpcurl[gRPCurl] can automatically parse protobuf definitions and connect to it (actual Protobuf sources are located in a separate repository which you can find at https://github.com/emeraldpay/emerald-grpc)
 
 Alternatively you can connect to port 8545 with traditional JSON RPC requests
 
@@ -189,12 +190,18 @@ NOTE: It's not necessary to use gRPC, as Dshackle can provide standard JSON RPC 
 
 Dshackle provides a custom gRPC based API, which provides additional methods and other features such as streaming responses.
 Please refer to the documentation: {link-docs}/07-methods.adoc[gRPC Methods]
-The Protobuf definitions could be found in link:proto/[./proto].
+The Protobuf definitions could be found at https://github.com/emeraldpay/emerald-grpc.
+
+.Get the Protobuf definitions
+[source,bash]
+----
+git clone https://github.com/emeraldpay/emerald-grpc
+----
 
 .Connect and listen for new blocks on Ethereum Mainnet
 [source,bash]
 ----
-grpcurl -import-path ./proto/ -proto blockchain.proto -d '{\"type\": 100}' -plaintext 127.0.0.1:2449 emerald.Blockchain/SubscribeHead
+grpcurl -import-path ./emerald-grpc/proto/ -proto blockchain.proto -d '{"type": 100}' -plaintext 127.0.0.1:2449 emerald.Blockchain/SubscribeHead
 ----
 
 `type: 100` specifies the blockchain id, and 100 means Ethereum Mainnet. `1` is for Bitcoin Mainnet.
@@ -227,7 +234,7 @@ It's one of the services provided by Dshackle, in addition to standard methods p
 .You can also subscribe to balances changes of the balance on an address:
 [source,bash]
 ----
-grpcurl -import-path ./proto/ -proto blockchain.proto -d '{\"asset\": {\"chain\": \"100\", \"code\": \"ether\"}, \"address\": {\"address_single\": {\"address\": \"0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2\"}}}' -plaintext 127.0.0.1:2449 emerald.Blockchain/SubscribeBalance
+grpcurl -import-path ./emerald-grpc/proto/ -proto blockchain.proto -d '{"asset": {"chain": "100", "code": "ether"}, "address": {"address_single": {"address": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"}}}' -plaintext 127.0.0.1:2449 emerald.Blockchain/SubscribeBalance
 ----
 
 .and see how balance of the contract responsible for Wrapped Ether is changing:
@@ -297,7 +304,7 @@ https://github.com/emeraldpay/emerald-api-js
 [source,json]
 ----
 "dependencies": {
-    "@emeraldpay/api-node": "0.3.2",
+    "@emeraldpay/api-node": "0.7.0"
 }
 ----
 
@@ -310,7 +317,8 @@ WARNING: The code in `master` branch is considered a development version, which 
 === Setting up environment
 
 Dshackle is written in Rust.
-Follow the https://rustup.rs/[Rustup] to setup the environment
+Follow the https://rustup.rs/[Rustup] to setup the environment.
+The build also needs the Protobuf compiler, `protoc`.
 
 === Build Dshackle
 
@@ -321,7 +329,7 @@ Follow the https://rustup.rs/[Rustup] to setup the environment
 cargo build --release
 ----
 
-You can find a redistributable zip in `target/release`
+The binary is `target/release/dshackle`
 
 ==== Make a Docker distribution
 

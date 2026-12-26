@@ -5,20 +5,19 @@
 Original Protobuf definitions can be found at https://github.com/emeraldpay/emerald-grpc
 
 === Javascript gRPC Client
-image:https://img.shields.io/npm/v/@emeraldpay/grpc-client.svg["npm (scoped)", link="https://www.npmjs.com/package/@emeraldpay/grpc-client"]
+image:https://img.shields.io/npm/v/@emeraldpay/api-node.svg["npm (scoped)", link="https://www.npmjs.com/package/@emeraldpay/api-node"]
 
 Emerald Javascript gRPC Client is a low level API and Stubs to access different services of Emerald, including Dshackle, more
-details at https://github.com/emeraldpay/emerald-js-grpc
+details at https://github.com/emeraldpay/emerald-api-js
 
 [source,json]
 ----
 "dependencies": {
-    "@emeraldpay/grpc-client": "0.11.0-0.2",
+    "@emeraldpay/api-node": "0.7.0"
 }
 ----
 
 === Java gRPC Client
-image:https://api.bintray.com/packages/emerald/emerald-grpc/emerald-grpc/images/download.svg[link="https://bintray.com/emerald/emerald-grpc/emerald-grpc/"]
 
 Emerald Java gRPC Client is a low level API and Stubs to access different services of Emerald, including Dshackle, more
 details at https://github.com/emeraldpay/emerald-java-client

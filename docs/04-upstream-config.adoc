@@ -158,17 +158,13 @@ Where `primary` and `secondary` are considered here a _standard_ upstreams, and 
 I.e. the Dshackle always starts with making requests to standard upstreams.
 If all of them failed, if responses are inconsistent (ex. for `eth_getTransactionCount`), or when it needs to broadcast to a wider network (`sendrawtransaction`), then upstreams with role `fallback` comes to use.
 
-The internal request order is (goes to next only if all upstreams on current step a not available or failed):
+The internal request order is (goes to next only if all upstreams on current step are not available or failed):
 
 1. tries with primary upstreams
-2. tries with secondary upstream
-3. ... delay (100ms at first, increased each iteration)
-4. tries with primary upstreams
-5. tries with secondary upstream
-6. tries with fallback upstreams
-7. ... go to step 3
+2. tries with secondary upstreams
+3. tries with fallback upstreams
 
-Steps 3-6 are repeated until a valid response received, or a timeout for the original request is reached.
+If none of them gave a valid response, the client gets an error.
 
 In general:
 
@@ -185,9 +181,9 @@ Options (default or as part of upstream config):
 
 | `disable-validation` | false | if `true` then Dshackle will not try to verify status of the upstream (could be useful for a trusted cloud
 provider such as Infura, but disabling it is not recommended for a normal node)
-| `min-peers` | 3 | specify minimum amount of connected peers, Dshackle will not use upstream with less than specified number
+| `min-peers` | 1 | specify minimum amount of connected peers, Dshackle will not use upstream with less than specified number
 | `timeout` | 60 | timeout in seconds after which request to the upstream will be discarded (and may be retried on an another upstream)
-| `balance` | `true` for ethereum, `false` for bitcoin | specify if this node should be used to fetch balance for an address
+| `balance` | `false` | specify if this Bitcoin node should be used to fetch balance for an address. Ethereum balances are available without it
 |===
 
 === Connection type
@@ -203,9 +199,11 @@ Dshackle currently supports
 .By default, a bitcoin upstream allows call to the following JSON RPC methods:
 - `getbestblockhash`
 - `getblock`
+- `getblockhash`
 - `getblocknumber`
 - `getblockcount`
 - `gettransaction`
+- `getmemorypool`
 - `getrawmempool`
 - `getrawtransaction`
 - `gettxout`
@@ -214,7 +212,6 @@ Dshackle currently supports
 - `sendrawtransaction`
 
 .Plus following methods are answered directly by Dshackle
-- `getmemorypool`
 - `getconnectioncount`
 - `getnetworkinfo`
 
@@ -247,6 +244,7 @@ Dshackle currently supports
 
 .Plus following methods are answered directly by Dshackle
 - `net_version`
+- `eth_chainId`
 - `net_peerCount`
 - `net_listening`
 - `web3_clientVersion`

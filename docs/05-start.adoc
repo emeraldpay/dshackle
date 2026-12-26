@@ -14,7 +14,8 @@ docker run -p 2449:2449 -v $(pwd):/config -w /config emeraldpay/dshackle:{versio
 === Install & Run manually
 
 1. Download the latest release from https://github.com/emeraldpay/dshackle/releases
-2. Unpack `tar -zxf dshackle-{version}.zip`
-3. Copy to `/opt` as `cp dshackle-{version}/dshackle /opt`
+   (`dshackle-linux-x64`, `dshackle-macos-arm64` or `dshackle-macos-x64`)
+2. Copy to `/opt` as `cp dshackle-linux-x64 /opt/dshackle`
+3. Make it executable with `chmod +x /opt/dshackle`
 4. Setup configuration in `/etc/dshackle`
 5. Run as `/opt/dshackle`

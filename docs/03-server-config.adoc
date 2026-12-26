@@ -12,6 +12,7 @@ If none found the application exists with an error.
 [source,yaml]
 ----
 version: v1
+host: 0.0.0.0
 port: 2449
 tls:
   enabled: true
@@ -27,7 +28,7 @@ cluster:
 
 It configures following:
 
-- server is listening with gRCP API on `0.0.0.0:2449`
+- server is listening with gRPC API on `0.0.0.0:2449`
 - TLS is enabled
 - server certificate is located at `server.crt` with the key for it at `server.p8.key`
 - the server requires a client authentication by TLS client certificate signed by `ca.crt` certificate
@@ -42,6 +43,10 @@ a| `version`
 |
 | Version of the format of the config
 
+a| `host`
+a| `host: 0.0.0.0`
+| Host to bind gRPC server. `127.0.0.1` by default
+
 a| `port`
 a| `port: 12449`
 | Port to bind gRPC server. `2449` by default
@@ -55,7 +60,7 @@ a| `proxy`
 |
 | Proxy configuration
 
-a| `upstreams`
+a| `cluster`
 |
 | Upstreams configuration
 |===

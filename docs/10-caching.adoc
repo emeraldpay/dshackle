@@ -15,8 +15,8 @@ Dshackle keeps latest blocks in memory (by default 64 blocks)
 
 === Redis cache
 
-Dshackle can optionally cache blocks and transactions in Redis cache. The values are cached up to 1 hour, but
-fresh blocks and transactions are cached for shorter period.
+Dshackle can optionally cache blocks and transactions in Redis cache. Blocks are cached up to 1 hour, and transactions
+up to 24 hours, but fresh ones are cached for shorter period.
 
 It makes sense to reuse the same Redis cache between multiple instances of the Dshackle.
 
@@ -46,8 +46,8 @@ cache:
 | Name | Default Value | Description
 
 | enabled
-| false
-| Set to `true` if Dshackle should use Redis for caching
+| `true` if the `redis` section is set
+| Set to `false` to not use Redis for caching
 
 | host
 | 127.0.0.1

@@ -140,10 +140,9 @@ version: v1
 cluster:
   upstreams:
     - id: ds
-      provider: dshackle
       connection:
         dshackle:
-          url: https://127.0.0.1:3449
+          url: https://127.0.0.1:2449
           tls:
             ca: ca.myhost.dev.crt
             certificate: client_1.crt

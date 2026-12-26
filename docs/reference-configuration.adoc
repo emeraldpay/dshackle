@@ -23,7 +23,6 @@ tls:
 
 monitoring:
   enabled: true
-  jvm: false
   extended: false
   prometheus:
     enabled: true
@@ -196,15 +195,15 @@ See <<monitoring>> section
 | Setup HTTP proxy that emulates all standard JSON RPC requests.
 See <<proxy>> section
 
-| `egressLog`
+| `access-log`
 |
-| Configure egress logging (requests to Dshackle).
-See <<egressLog>> section
+| Configure access logging (requests to Dshackle).
+See <<accessLog>> section
 
-| `ingressLog`
+| `request-log`
 |
-| Configure ingress logging (requests made by Dshackle to upstreams).
-See <<ingressLog>> section
+| Configure request logging (requests made by Dshackle to upstreams).
+See <<requestLog>> section
 
 | `tokens`
 |
@@ -277,7 +276,6 @@ Configure Prometheus monitoring
 ----
 monitoring:
   enabled: true
-  jvm: false
   extended: false
   prometheus:
     enabled: true
@@ -293,10 +291,6 @@ monitoring:
 | `enabled`
 | `true`
 | Enable/Disable monitoring endpoint
-
-| `jvm`
-| `false`
-| Enable/Disable JVM metrics (threads, GC, memory, etc)
 
 | `extended`
 | `false`
@@ -404,7 +398,7 @@ proxy:
 | `8080`
 | Port to bind HTTP server
 
-| `port`
+| `preserve-batch-order`
 | `false`
 | Should proxy preserve request-response correspondence when sending batch request via http
 
@@ -631,7 +625,7 @@ cache:
 | Option | Default Value | Description
 
 | `enabled`
-| `false`
+a| `true` if the `redis` section is set
 | Enable/disable Redis cache
 
 | `host`
@@ -663,7 +657,7 @@ signed-response:
   private-key: /path/key.pem
 ----
 
-.Redis Config
+.Signed Response Config
 [cols="2a,2,5"]
 |===
 | Option | Default Value | Description
@@ -950,10 +944,9 @@ Default is 15Mb
 Defaults is `1`
 
 | `ws.compress`
-| Enable compression for WebSocket connection (i.e., `permessage-deflate`). May not work with some servers.
-Defaults is `false`
+| Not supported. The option is ignored with a warning.
 
-| `ws.disable-methods`
+| `ws.disabled-methods`
 | A list of RPC methods that should _not_ be sent via WebSocket connection, even if it's available. The HTTP JSON RPC will be used instead. Ex. large `trace_` calls that overload the WebSocket connection. Default is empty list.
 Listing `eth_subscribe` turns off the subscriptions made on the node: the current head is polled instead of being received with `newHeads`, and the upstream provides no `newPendingTransactions`.
 
@@ -998,13 +991,25 @@ esplora:
   url: "http://127.0.0.1:3001"
 ----
 
-| `zeromq.address`
+| `zeromq.url`
 a| Set up an additional connection via ZeroMQ protocol to subscribe to the new blocks.
 The node must be launched with the same address specified as `-zmqpubhashblock="tcp://${HOST}:${POST}"` or in `bitcoin.conf`
 [source,yaml]
 ----
 zeromq:
   url: "tcp://127.0.0.1:5555"
+----
+
+| `zeromq.topics`
+a| List of ZeroMQ topics provided to clients through the gRPC `NativeSubscribe`: `hashblock`, `hashtx`, `rawblock`, `rawtx`.
+The node must publish them on the same address. Default is empty list.
+[source,yaml]
+----
+zeromq:
+  url: "tcp://127.0.0.1:5555"
+  topics:
+    - hashtx
+    - rawtx
 ----
 
 |===
@@ -1079,7 +1084,8 @@ Balance and allowance requests and subscriptions forwarded to it are not limited
 | Option | Description
 
 | `host` and `port`, or `url`
-| Address to connect to
+| Address to connect to.
+The default `port` is `2448`, so set it explicitly to connect to a Dshackle on its default port `2449`.
 
 | `tls`
 a| TLS configuration for the connection.
