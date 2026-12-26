@@ -46,9 +46,7 @@ Blockchains support:
 - Bitcoin
 - Bitcoin testnets
 
-image::dshackle-intro.png[alt="",width=80%,align="center"]
-
-WARNING: The project is still under development, please use with caution.
+image::dshackle-intro.svg[alt="How Dshackle routes, retries, caches and broadcasts requests",width=100%,align="center"]
 
 == Quick Start
 
