@@ -77,10 +77,29 @@ jobs:
           asset_name: ${{ steps.set-artifact-file.outputs.filename }}
           overwrite: true
 
+  docker-tags:
+    name: Docker tags
+    runs-on: ubuntu-latest
+    outputs:
+      tags: ${{ steps.tags.outputs.tags }}
+    steps:
+      - name: Prepare tags
+        id: tags
+        env:
+          RELEASE: ${{ github.ref_name }}
+        run: |
+          # the images are published without the `v` prefix of the Git tag
+          VERSION="${RELEASE#v}"
+          tags=(snapshot "$VERSION")
+          # a pre-release (ex. 1.2.3-rc.1) must not replace the image of a stable version
+          if [[ "${{ github.event.release.prerelease }}" != "true" && "$VERSION" =~ ^([0-9]+\.[0-9]+)\.[0-9]+$ ]]; then
+            tags+=("${BASH_REMATCH[1]}")
+          fi
+          echo "tags=${tags[*]}" >> "$GITHUB_OUTPUT"
+
   publish-docker:
+    needs: docker-tags
     uses: ./.github/workflows/docker.yaml
     with:
-      tags: |
-        snapshot
-        ${{ github.ref_name }}
+      tags: ${{ needs.docker-tags.outputs.tags }}
     secrets: inherit

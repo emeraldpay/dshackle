@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       tags:
-        description: Tags to publish, one per line. The build time and the commit hash are always added.
+        description: Tags to publish, separated by spaces or new lines. The build time and the commit hash are always added.
         type: string
         required: true
 
