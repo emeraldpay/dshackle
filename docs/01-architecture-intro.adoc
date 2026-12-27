@@ -30,7 +30,7 @@ And for a request:
 
 Based on these factors, Dshackle executes the request on a most optimal node.
 For most of the simple requests, it just gets a node that is synchronized to the point that must have a response for that particular request.
-If node failed, returned an invalid response, returned an empty response when shouldn't then Dshackle tries again on another node, or on the same node after awhile (default is 200ms between failover repeats)
+If node failed, returned an invalid response, returned an empty response when shouldn't then Dshackle tries again on another node
 
 === Proxy
 

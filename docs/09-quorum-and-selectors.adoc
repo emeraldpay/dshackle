@@ -1,7 +1,67 @@
 == Quorum
 
-TBD
+Quorum is the criteria to accept a response from an upstream.
+Dshackle has it preconfigured for the standard methods, for example:
+
+- `eth_getBalance` goes only to upstreams at the current head
+- `eth_getTransactionCount` is requested from several upstreams, and the largest value is used
+- `eth_sendRawTransaction` and `sendrawtransaction` are broadcast to several upstreams
+
+For a method enabled in the upstream config the quorum can be set with:
+
+- `always` (default) - accept any response
+- `not_empty` - accept a not _null_ value, otherwise retry another upstream
+- `not_lagging` - use only a fully synced upstream
+
+[source,yaml]
+----
+upstreams:
+  - id: my-node
+    blockchain: ethereum
+    methods:
+      enabled:
+        - name: trace_transaction
+          quorum: not_empty
+----
+
+The same way the quorum can be changed for a standard method.
+For example, `eth_call` by default accepts an upstream with a small lag, and with `quorum: not_lagging` it goes only to upstreams at the current height.
+
+NOTE: The quorum applies to the whole blockchain, and is taken from the first upstream which has the method.
+So set the same value for all upstreams of that blockchain.
 
 == Selectors
 
-TBD
+A selector limits a request to the upstreams with particular labels.
+The labels are set in the upstream config:
+
+[source,yaml]
+----
+upstreams:
+  - id: my-node
+    blockchain: ethereum
+    labels:
+      archive: true
+      provider: geth
+----
+
+The selector is the `selector` field of the gRPC `NativeCallRequest`, and it applies to all items of the request.
+
+NOTE: Selectors are available only with gRPC. JSON RPC proxy uses all upstreams.
+
+.Types of selectors
+- `labelSelector` - the label `name` has one of the values in `value`. Without a value it only checks that the label exists
+- `existsSelector` - the label `name` exists
+- `andSelector` - all the `selectors` match
+- `orSelector` - at least one of the `selectors` matches
+- `notSelector` - the `selector` doesn't match
+
+.Call only an archive node
+[source,bash]
+----
+grpcurl -import-path ./emerald-grpc/proto/ -proto blockchain.proto -d '{"chain": 100, "selector": {"labelSelector": {"name": "archive", "value": ["true"]}}, "items": [{"id": 1, "method": "eth_blockNumber", "payload": "W10="}]}' -plaintext 127.0.0.1:2449 emerald.Blockchain/NativeCall
+----
+
+`payload` is the JSON parameters, which gRPCurl takes encoded as Base64. `W10=` is `[]`.
+
+If there is no upstream with such labels the request fails.

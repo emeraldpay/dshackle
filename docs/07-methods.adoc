@@ -10,7 +10,7 @@ NOTE: It's not necessary to use gRPC, as Dshackle can provide standard JSON RPC 
 
 === gRPC definition
 
-The source code for the Protobuf definitions could be found in link:../proto/[/proto].
+The source code for the Protobuf definitions could be found at https://github.com/emeraldpay/emerald-grpc.
 
 .Service API
 [source,proto]
@@ -21,6 +21,11 @@ service Blockchain {
     rpc SubscribeTxStatus (TxStatusRequest) returns (stream TxStatus) {}
 
     rpc GetBalance (BalanceRequest) returns (stream AddressBalance) {}
+
+    rpc GetAddressAllowance (AddressAllowanceRequest) returns (stream AddressAllowance) {}
+    rpc SubscribeAddressAllowance (AddressAllowanceRequest) returns (stream AddressAllowance) {}
+
+    rpc EstimateFee (EstimateFeeRequest) returns (EstimateFeeResponse) {}
 
     rpc NativeCall (NativeCallRequest) returns (stream NativeCallReplyItem) {}
     rpc NativeSubscribe (NativeSubscribeRequest) returns (stream NativeSubscribeReplyItem) {}
@@ -59,8 +64,8 @@ Where:
 - `items` as a list of independent requests, which may be executed in different nodes in parallels or in different order, with:
 * `method` - a JSON RPC standard name, ex: `eth_getBlockByHash`
 * `payload` - list of parameters for the methods, encoded as JSON string, ex. `["0xe670ec64341771606e55d6b4ca35a1a6b75ee3d5145a99d05921026d1527331", true]`
-- `Selector` and `AvailabilityEnum` are described in reference, in short they allow to specify which nodes must be selected
-to execute the reques (i.e. "execute only on an archive node")
+- `selector` specifies which nodes must be selected to execute the request (i.e. "execute only on an archive node"), see link:09-quorum-and-selectors.adoc[Quorum and Selectors]
+- `quorum` and `min_availability` are not used by Dshackle
 
 .NativeCallReplyItem
 [source,proto]
@@ -70,7 +75,7 @@ message NativeCallReplyItem {
     uint32 id = 1;
     bool succeed = 2;
     bytes payload = 3;
-    bytes error = 4;
+    string errorMessage = 4;
     NativeCallReplySignature signature = 5;
 }
 
@@ -85,7 +90,7 @@ message NativeCallReplySignature {
 Where:
 
 - `payload` is JSON response for a particular call (`result` field), encoded into a string (`succeed` is true)
-- or `error` if request failed (`succeed` is false)
+- or `errorMessage` if request failed (`succeed` is false)
 
 NOTE: Reply Items comes right after their execution on an upstream, therefore streaming response.
 It allows building non-blocking queries
@@ -124,17 +129,15 @@ Here we generate a pair of Secret and Public keys using openssl.
 ----
 export KEYNAME=mykey
 
-openssl ecparam -name secp256k1 -out $KEYNAME_param.pem
-openssl ecparam -in $KEYNAME_param.pem -genkey -noout -out $KEYNAME.pem
+openssl ecparam -name secp256k1 -genkey -noout | openssl pkcs8 -topk8 -nocrypt -out $KEYNAME.pem
 
 openssl ec -in $KEYNAME.pem -text
 openssl ec -in $KEYNAME.pem -out ${KEYNAME}_pub.pem -pubout
 
-rm $KEYNAME_param.pem
 cat ${KEYNAME}_pub.pem
 ----
 
-As a result you get `mykey.pem` with secret key to use on server, and `mykey_pub.pem` with public key to use on client to verify signatures.
+As a result you get `mykey.pem` with secret key (in PKCS 8 format) to use on server, and `mykey_pub.pem` with public key to use on client to verify signatures.
 
 ==== How to verify a signature
 
@@ -266,7 +269,7 @@ Where:
 - `reorg` - number of reorganized blocks, if reorg happened
 
 The stream starts with the current head and then goes block by block: each block is a child of the previous one, without gaps or reorgs.
-This is done on a best effort basis for up to 16 recent blocks: a deeper reorg, or a block no upstream can provide in time, produces a gap.
+This is done on a best effort basis for a limited number of recent blocks: a deeper reorg, or a block no upstream can provide in time, produces a gap.
 
 === SubscribeBalance or GetBalance
 
@@ -301,7 +304,7 @@ message AddressBalance {
 }
 ----
 
-==== SubscribeTxStatus
+=== SubscribeTxStatus
 
 Subscribes to transaction confirmations.
 Allows to send a transactions and then listen to all changes until it gets enough confirmations.
@@ -328,6 +331,162 @@ message TxStatus {
     uint32 confirmations = 5;
 }
 ----
+
+=== EstimateFee
+
+Estimates the current fee based on the transactions in the latest blocks.
+
+.Request
+[source,proto]
+----
+message EstimateFeeRequest {
+    ChainRef chain = 1;
+    FeeEstimationMode mode = 2;
+    uint32 blocks = 3;
+}
+----
+
+Where:
+
+- `mode` - which transaction of each block to use:
+* `AVG_LAST` - average over the last transactions
+* `AVG_T5`, `AVG_T20`, `AVG_T50` - average over the 5th, 20th or 50th transactions from the end
+* `AVG_MIDDLE` - average over the transactions in the middle
+* `AVG_TOP` - average over the first transactions
+* `MIN_ALWAYS` - minimal fee that would be accepted by all of these blocks
+- `blocks` - how many of the latest blocks to use. The server limits it, and the limit for Bitcoin is much lower than for Ethereum
+
+.Response
+[source,proto]
+----
+message EstimateFeeResponse {
+    oneof fee_type {
+        EthereumStdFees ethereumStd = 1;
+        EthereumExtFees ethereumExtended = 2;
+        BitcoinStdFees bitcoinStd = 3;
+    }
+}
+
+message EthereumStdFees {
+    string fee = 1;
+}
+
+message EthereumExtFees {
+    string expect = 1;
+    string priority = 2;
+    string max = 3;
+}
+
+message BitcoinStdFees {
+    uint64 satPerKb = 1;
+}
+----
+
+Where:
+
+- `ethereumExtended` is for blockchains with EIP-1559, and `ethereumStd` for other Ethereum blockchains. All values are in Wei:
+* `expect` - the fee expected to be actually paid, i.e., Base Fee + Priority Fee
+* `priority` - Priority Fee
+* `max` - Max Fee
+- `bitcoinStd` is in Satoshi per Kilobyte (1024 bytes)
+
+=== SubscribeAddressAllowance or GetAddressAllowance
+
+Subscribes to changes (`SubscribeAddressAllowance`) or gets current (`GetAddressAllowance`) ERC-20 allowances of an address.
+
+NOTE: Dshackle doesn't track allowances itself, it forwards the request to a `dshackle` upstream that supports them.
+Without such an upstream the request fails with the `UNAVAILABLE` status.
+The capabilities of the upstreams are in the response of <<describe>>.
+
+.Request
+[source,proto]
+----
+message AddressAllowanceRequest {
+    ChainRef chain = 1;
+    AnyAddress address = 2;
+    repeated SingleAddress contract_addresses = 3;
+}
+----
+
+Where `contract_addresses` limits the response to the specified tokens. If it's empty, all tokens are included.
+
+.Response (stream of)
+[source,proto]
+----
+message AddressAllowance {
+    ChainRef chain = 1;
+    SingleAddress address = 2;
+    SingleAddress contract_address = 3;
+    SingleAddress owner_address = 4;
+    SingleAddress spender_address = 5;
+    string allowance = 6;
+    string available = 7;
+}
+----
+
+Where `available` is the amount that can be actually spent, i.e., the smallest of the allowance and the balance of the owner.
+
+[#describe]
+=== Describe
+
+Returns the blockchains available on the server. The request has no parameters.
+
+.Response
+[source,proto]
+----
+message DescribeResponse {
+    repeated DescribeChain chains = 1;
+}
+
+message DescribeChain {
+    ChainRef chain = 1;
+    ChainStatus status = 2;
+    repeated NodeDetails nodes = 3;
+    repeated string supportedMethods = 4;
+    repeated string excludedMethods = 5;
+    repeated Capabilities capabilities = 6;
+    repeated string supportedSubscriptions = 7;
+}
+----
+
+Where:
+
+- `status` - current status, same as in <<subscribe-status>>
+- `nodes` - upstreams with their labels, which can be used in link:09-quorum-and-selectors.adoc[Selectors]
+- `supportedMethods` - methods available through `NativeCall`
+- `excludedMethods` - not used, always empty
+- `capabilities` - what the upstreams support: `CAP_CALLS`, `CAP_BALANCE` or `CAP_ALLOWANCE`
+- `supportedSubscriptions` - subscriptions available through `NativeSubscribe`
+
+[#subscribe-status]
+=== SubscribeStatus
+
+Subscribes to the status of the blockchains specified in the request.
+It starts with the current status, and then sends a new one on each change.
+For a blockchain that is not configured on the server it only returns `AVAIL_UNAVAILABLE`.
+
+.Request
+[source,proto]
+----
+message StatusRequest {
+    repeated ChainRef chains = 1;
+}
+----
+
+.Response (stream of)
+[source,proto]
+----
+message ChainStatus {
+    ChainRef chain = 1;
+    AvailabilityEnum availability = 2;
+    uint32 quorum = 3;
+}
+----
+
+Where:
+
+- `availability` - one of `AVAIL_OK`, `AVAIL_LAGGING`, `AVAIL_IMMATURE`, `AVAIL_SYNCING` or `AVAIL_UNAVAILABLE`
+- `quorum` - number of upstreams that are not unavailable
 
 === gRPC Client Libraries
 

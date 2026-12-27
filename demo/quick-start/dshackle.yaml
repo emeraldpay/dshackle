@@ -1,21 +1,40 @@
 version: v1
+host: 0.0.0.0
 port: 2449
 tls:
   enabled: false
-
+proxy:
+  host: 0.0.0.0
+  port: 8545
+  routes:
+    - id: eth
+      blockchain: ethereum
+    - id: sepolia
+      blockchain: sepolia
 cluster:
   upstreams:
     - id: infura-eth
-      chain: ethereum
+      blockchain: ethereum
       connection:
         ethereum:
           rpc:
             url: "https://mainnet.infura.io/v3/${INFURA_USER}"
           ws:
             url: "wss://mainnet.infura.io/ws/v3/${INFURA_USER}"
-    - id: infura-sepolia
-      chain: sepolia
+    - id: local-eth
+      blockchain: ethereum
       connection:
         ethereum:
           rpc:
-            url: "https://sepolia.infura.io/v3/${INFURA_USER}"
+            url: "http://192.168.1.100:8545/"
+          ws:
+            url: "ws://192.168.1.100:8546"
+    - id: bitcoin-main
+      blockchain: bitcoin
+      connection:
+        bitcoin:
+          rpc:
+            url: "http://localhost:8332"
+            basic-auth:
+              username: bitcoin
+              password: test

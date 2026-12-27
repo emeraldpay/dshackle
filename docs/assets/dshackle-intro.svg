@@ -1,0 +1,315 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 480" role="img" aria-labelledby="title desc">
+  <!--
+    The animation is only CSS, because scripts are not executed when SVG is used as an image.
+    It's one 25 second loop shared by all elements, i.e., 4% of the keyframes is a second.
+    Without the animation (reduced motion, or a static renderer) it's a plain schema.
+  -->
+  <title id="title">How Dshackle handles requests</title>
+  <desc id="desc">An app sends requests to Dshackle, which tracks the state of four nodes, skips the one that is syncing, retries on another node after a 429 error, answers known data from cache, and broadcasts transactions to several nodes.</desc>
+  <style>
+    /* The colors are based on the theme of the Emerald website */
+    svg {
+      --bg: #ffffff; --border: #d2d2d2; --box: #f4f4f4; --text: #1d1d1e; --muted: #616162;
+      --brand: #d6f6e7; --brand-border: #32d486; --active: #32d486; --row: #ffffff;
+      --request: #1d1d1e; --reply: #28aa6b; --head: #32d486; --ok: #1e7f50; --wait: #757576; --err: #fb285a; --err-text: #c92048;
+    }
+    @media (prefers-color-scheme: dark) {
+      svg {
+        --bg: #1d1d1e; --border: #616162; --box: #343435; --text: #f4f4f4; --muted: #b9b9bb;
+        --brand: #124a2f; --brand-border: #32d486; --active: #1e7f50; --row: #1d1d1e;
+        --request: #ffffff; --reply: #32d486; --head: #5bdd9e; --ok: #5bdd9e; --wait: #a3a3a5; --err: #fb285a; --err-text: #fc7e9c;
+      }
+    }
+    text { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: var(--text) }
+    .bg { fill: var(--bg); stroke: var(--border) }
+    .box { fill: var(--box); stroke: var(--border); stroke-width: 1.5 }
+    .brand { fill: var(--brand); stroke: var(--brand-border); stroke-width: 2 }
+    .row { fill: var(--row) }
+    .row-active { fill: var(--active) }
+    .row-text { font-size: 15px; font-weight: 500 }
+    .link { stroke: var(--border); stroke-width: 2; fill: none }
+    .link-off { stroke-dasharray: 5 6 }
+    .name { font-size: 17px; font-weight: 600 }
+    .brand-name { font-size: 22px; font-weight: 700 }
+    .small { font-size: 13px; fill: var(--muted) }
+    .mono { font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px }
+    .method { font-weight: 600 }
+    .caption { font-size: 22px; font-weight: 600 }
+    .details { font-size: 15px; fill: var(--muted) }
+    .text-ok { fill: var(--ok) }
+    .text-wait { fill: var(--wait) }
+    .text-err { fill: var(--err-text) }
+    .fill-ok, .reply { fill: var(--reply) }
+    .fill-wait { fill: var(--wait) }
+    .fill-err, .error { fill: var(--err) }
+    .request { fill: var(--request) }
+    .head { fill: var(--head) }
+    .packet { stroke: var(--bg); stroke-width: 2 }
+    .track { fill: var(--border) }
+    .alert { fill: none; stroke: var(--err); stroke-width: 2 }
+    .cross { stroke: var(--wait); stroke-width: 3; stroke-linecap: round }
+    .hidden { opacity: 0 }
+    .anim { animation-duration: 25s; animation-timing-function: linear; animation-iteration-count: infinite }
+    @media (prefers-reduced-motion: reduce) {
+      .anim { animation: none }
+    }
+
+    /* Scenes: 1. heads, 2. routing, 3. retry, 4. cache, 5. broadcast; 20% of the loop each */
+    @keyframes scene-1 { 0% { opacity: 1 } 19.2% { opacity: 1 } 20% { opacity: 0 } 100% { opacity: 0 } }
+    .scene-1 { animation-name: scene-1 }
+    @keyframes scene-2 { 0% { opacity: 0 } 20% { opacity: 0 } 20.8% { opacity: 1 } 39.2% { opacity: 1 } 40% { opacity: 0 } 100% { opacity: 0 } }
+    .scene-2 { animation-name: scene-2 }
+    @keyframes scene-3 { 0% { opacity: 0 } 40% { opacity: 0 } 40.8% { opacity: 1 } 59.2% { opacity: 1 } 60% { opacity: 0 } 100% { opacity: 0 } }
+    .scene-3 { animation-name: scene-3 }
+    @keyframes scene-4 { 0% { opacity: 0 } 60% { opacity: 0 } 60.8% { opacity: 1 } 79.2% { opacity: 1 } 80% { opacity: 0 } 100% { opacity: 0 } }
+    .scene-4 { animation-name: scene-4 }
+    @keyframes scene-5 { 0% { opacity: 0 } 80% { opacity: 0 } 80.8% { opacity: 1 } 99.2% { opacity: 1 } 100% { opacity: 0 } 100% { opacity: 0 } }
+    .scene-5 { animation-name: scene-5 }
+    /* Between the app and Dshackle */
+    @keyframes app-request {
+      22.95% { transform: translate(0px, 0px); opacity: 0 }  23% { transform: translate(0px, 0px); opacity: 1 }
+      26% { transform: translate(116px, 0px); opacity: 1 }  26.05% { transform: translate(116px, 0px); opacity: 0 }
+      41.95% { transform: translate(0px, 0px); opacity: 0 }  42% { transform: translate(0px, 0px); opacity: 1 }
+      44.5% { transform: translate(116px, 0px); opacity: 1 }  44.55% { transform: translate(116px, 0px); opacity: 0 }
+      63.95% { transform: translate(0px, 0px); opacity: 0 }  64% { transform: translate(0px, 0px); opacity: 1 }
+      67% { transform: translate(116px, 0px); opacity: 1 }  67.05% { transform: translate(116px, 0px); opacity: 0 }
+      81.95% { transform: translate(0px, 0px); opacity: 0 }  82% { transform: translate(0px, 0px); opacity: 1 }
+      85% { transform: translate(116px, 0px); opacity: 1 }  85.05% { transform: translate(116px, 0px); opacity: 0 }
+    }
+    .app-request { animation-name: app-request }
+    @keyframes app-reply {
+      34.95% { transform: translate(116px, 0px); opacity: 0 }  35% { transform: translate(116px, 0px); opacity: 1 }
+      38% { transform: translate(0px, 0px); opacity: 1 }  38.05% { transform: translate(0px, 0px); opacity: 0 }
+      55.45% { transform: translate(116px, 0px); opacity: 0 }  55.5% { transform: translate(116px, 0px); opacity: 1 }
+      58% { transform: translate(0px, 0px); opacity: 1 }  58.05% { transform: translate(0px, 0px); opacity: 0 }
+      70.95% { transform: translate(116px, 0px); opacity: 0 }  71% { transform: translate(116px, 0px); opacity: 1 }
+      74% { transform: translate(0px, 0px); opacity: 1 }  74.05% { transform: translate(0px, 0px); opacity: 0 }
+      94.45% { transform: translate(116px, 0px); opacity: 0 }  94.5% { transform: translate(116px, 0px); opacity: 1 }
+      97% { transform: translate(0px, 0px); opacity: 1 }  97.05% { transform: translate(0px, 0px); opacity: 0 }
+    }
+    .app-reply { animation-name: app-reply }
+    @keyframes app-head {
+      10.95% { transform: translate(116px, 0px); opacity: 0 }  11% { transform: translate(116px, 0px); opacity: 1 }
+      14% { transform: translate(0px, 0px); opacity: 1 }  14.05% { transform: translate(0px, 0px); opacity: 0 }
+    }
+    .app-head { animation-name: app-head }
+    /* Between Dshackle and the nodes */
+    @keyframes n1-head {
+      2.95% { transform: translate(170px, -135px); opacity: 0 }  3% { transform: translate(170px, -135px); opacity: 1 }
+      6% { transform: translate(0px, 0px); opacity: 1 }  6.05% { transform: translate(0px, 0px); opacity: 0 }
+    }
+    .n1-head { animation-name: n1-head }
+    @keyframes n4-head {
+      3.95% { transform: translate(170px, 135px); opacity: 0 }  4% { transform: translate(170px, 135px); opacity: 1 }
+      7% { transform: translate(0px, 0px); opacity: 1 }  7.05% { transform: translate(0px, 0px); opacity: 0 }
+    }
+    .n4-head { animation-name: n4-head }
+    @keyframes n3-head {
+      5.95% { transform: translate(170px, 45px); opacity: 0 }  6% { transform: translate(170px, 45px); opacity: 1 }
+      9% { transform: translate(0px, 0px); opacity: 1 }  9.05% { transform: translate(0px, 0px); opacity: 0 }
+    }
+    .n3-head { animation-name: n3-head }
+    @keyframes n1-request {
+      27.95% { transform: translate(0px, 0px); opacity: 0 }  28% { transform: translate(0px, 0px); opacity: 1 }
+      30.5% { transform: translate(170px, -135px); opacity: 1 }  30.55% { transform: translate(170px, -135px); opacity: 0 }
+      85.95% { transform: translate(0px, 0px); opacity: 0 }  86% { transform: translate(0px, 0px); opacity: 1 }
+      88% { transform: translate(170px, -135px); opacity: 1 }  88.05% { transform: translate(170px, -135px); opacity: 0 }
+    }
+    .n1-request { animation-name: n1-request }
+    @keyframes n1-reply {
+      31.95% { transform: translate(170px, -135px); opacity: 0 }  32% { transform: translate(170px, -135px); opacity: 1 }
+      34.5% { transform: translate(0px, 0px); opacity: 1 }  34.55% { transform: translate(0px, 0px); opacity: 0 }
+      88.95% { transform: translate(170px, -135px); opacity: 0 }  89% { transform: translate(170px, -135px); opacity: 1 }
+      91% { transform: translate(0px, 0px); opacity: 1 }  91.05% { transform: translate(0px, 0px); opacity: 0 }
+    }
+    .n1-reply { animation-name: n1-reply }
+    @keyframes n3-request {
+      44.95% { transform: translate(0px, 0px); opacity: 0 }  45% { transform: translate(0px, 0px); opacity: 1 }
+      47% { transform: translate(170px, 45px); opacity: 1 }  47.05% { transform: translate(170px, 45px); opacity: 0 }
+      86.95% { transform: translate(0px, 0px); opacity: 0 }  87% { transform: translate(0px, 0px); opacity: 1 }
+      89% { transform: translate(170px, 45px); opacity: 1 }  89.05% { transform: translate(170px, 45px); opacity: 0 }
+    }
+    .n3-request { animation-name: n3-request }
+    @keyframes n3-reply {
+      89.95% { transform: translate(170px, 45px); opacity: 0 }  90% { transform: translate(170px, 45px); opacity: 1 }
+      92% { transform: translate(0px, 0px); opacity: 1 }  92.05% { transform: translate(0px, 0px); opacity: 0 }
+    }
+    .n3-reply { animation-name: n3-reply }
+    @keyframes n3-error {
+      47.95% { transform: translate(170px, 45px); opacity: 0 }  48% { transform: translate(170px, 45px); opacity: 1 }
+      50% { transform: translate(0px, 0px); opacity: 1 }  50.05% { transform: translate(0px, 0px); opacity: 0 }
+    }
+    .n3-error { animation-name: n3-error }
+    @keyframes n4-request {
+      50.45% { transform: translate(0px, 0px); opacity: 0 }  50.5% { transform: translate(0px, 0px); opacity: 1 }
+      52.5% { transform: translate(170px, 135px); opacity: 1 }  52.55% { transform: translate(170px, 135px); opacity: 0 }
+      87.95% { transform: translate(0px, 0px); opacity: 0 }  88% { transform: translate(0px, 0px); opacity: 1 }
+      90% { transform: translate(170px, 135px); opacity: 1 }  90.05% { transform: translate(170px, 135px); opacity: 0 }
+    }
+    .n4-request { animation-name: n4-request }
+    @keyframes n4-reply {
+      52.95% { transform: translate(170px, 135px); opacity: 0 }  53% { transform: translate(170px, 135px); opacity: 1 }
+      55% { transform: translate(0px, 0px); opacity: 1 }  55.05% { transform: translate(0px, 0px); opacity: 0 }
+      91.45% { transform: translate(170px, 135px); opacity: 0 }  91.5% { transform: translate(170px, 135px); opacity: 1 }
+      93.5% { transform: translate(0px, 0px); opacity: 1 }  93.55% { transform: translate(0px, 0px); opacity: 0 }
+    }
+    .n4-reply { animation-name: n4-reply }
+    /* Heights: each node gets the new block a bit before Dshackle hears of it. Hidden on the loop restart, when they go back */
+    @keyframes n1-old { 0% { opacity: 0 } 0.01% { opacity: 0 } 0.21% { opacity: 1 } 2.8% { opacity: 1 } 3% { opacity: 0 } 100% { opacity: 0 } }
+    .n1-old { animation-name: n1-old }
+    @keyframes n1-new { 0% { opacity: 0 } 3% { opacity: 0 } 3.2% { opacity: 1 } 99.7% { opacity: 1 } 99.9% { opacity: 0 } 100% { opacity: 0 } }
+    .n1-new { animation-name: n1-new }
+    @keyframes n4-old { 0% { opacity: 0 } 0.01% { opacity: 0 } 0.21% { opacity: 1 } 3.8% { opacity: 1 } 4% { opacity: 0 } 100% { opacity: 0 } }
+    .n4-old { animation-name: n4-old }
+    @keyframes n4-new { 0% { opacity: 0 } 4% { opacity: 0 } 4.2% { opacity: 1 } 99.7% { opacity: 1 } 99.9% { opacity: 0 } 100% { opacity: 0 } }
+    .n4-new { animation-name: n4-new }
+    @keyframes n3-old { 0% { opacity: 0 } 0.01% { opacity: 0 } 0.21% { opacity: 1 } 5.8% { opacity: 1 } 6% { opacity: 0 } 100% { opacity: 0 } }
+    .n3-old { animation-name: n3-old }
+    @keyframes n3-new { 0% { opacity: 0 } 6% { opacity: 0 } 6.2% { opacity: 1 } 99.7% { opacity: 1 } 99.9% { opacity: 0 } 100% { opacity: 0 } }
+    .n3-new { animation-name: n3-new }
+    /* The rate limited node is paused, and then gets back to the pool */
+    @keyframes paused { 0% { opacity: 0 } 47% { opacity: 0 } 47.3% { opacity: 1 } 78.7% { opacity: 1 } 79% { opacity: 0 } 100% { opacity: 0 } }
+    .paused { animation-name: paused }
+    @keyframes not-paused { 0% { opacity: 1 } 47% { opacity: 1 } 47.3% { opacity: 0 } 78.7% { opacity: 0 } 79% { opacity: 1 } 100% { opacity: 1 } }
+    .not-paused { animation-name: not-paused }
+    @keyframes skipped { 0% { opacity: 0 } 26% { opacity: 0 } 26.5% { opacity: 1 } 37.5% { opacity: 1 } 38% { opacity: 0 } 100% { opacity: 0 } }
+    .skipped { animation-name: skipped }
+    /* The caption of the static version */
+    @keyframes no-static { 0%, 100% { opacity: 0 } }
+    .no-static { animation-name: no-static }
+  </style>
+
+  <rect class="bg" x="0.5" y="0.5" width="959" height="479"/>
+
+  <line class="link" x1="224" y1="200" x2="340" y2="200"/>
+  <line class="link" x1="520" y1="200" x2="690" y2="65"/>
+  <line class="link link-off" x1="520" y1="200" x2="690" y2="155"/>
+  <line class="link" x1="520" y1="200" x2="690" y2="245"/>
+  <line class="link" x1="520" y1="200" x2="690" y2="335"/>
+  <path class="cross anim hidden skipped" d="M600 172 l10 10 m0 -10 l-10 10"/>
+
+  <!-- Client -->
+  <rect class="box" x="24" y="145" width="200" height="110"/>
+  <text class="name" x="124" y="176" text-anchor="middle">Your app</text>
+  <text class="mono method anim hidden scene-1" x="124" y="204" text-anchor="middle">eth_subscribe</text>
+  <text class="mono method anim hidden scene-2" x="124" y="204" text-anchor="middle">eth_getBalance</text>
+  <text class="mono method anim hidden scene-3" x="124" y="204" text-anchor="middle">eth_call</text>
+  <text class="mono method anim hidden scene-4" x="124" y="204" text-anchor="middle">eth_getBlockByHash</text>
+  <text class="mono method anim hidden scene-5" x="124" y="204" text-anchor="middle">eth_sendRawTransaction</text>
+  <text class="small" x="124" y="236" text-anchor="middle">HTTP, WebSocket or gRPC</text>
+
+  <!-- Dshackle -->
+  <rect class="brand" x="340" y="62" width="180" height="276"/>
+  <text class="brand-name" x="430" y="98" text-anchor="middle">Dshackle</text>
+  <g transform="translate(354 118)">
+    <rect class="row" width="152" height="34"/>
+    <rect class="row-active anim hidden scene-1" width="152" height="34"/>
+    <text class="row-text" x="76" y="22" text-anchor="middle">Track heads</text>
+  </g>
+  <g transform="translate(354 160)">
+    <rect class="row" width="152" height="34"/>
+    <rect class="row-active anim hidden scene-2" width="152" height="34"/>
+    <text class="row-text" x="76" y="22" text-anchor="middle">Route</text>
+  </g>
+  <g transform="translate(354 202)">
+    <rect class="row" width="152" height="34"/>
+    <rect class="row-active anim hidden scene-3" width="152" height="34"/>
+    <text class="row-text" x="76" y="22" text-anchor="middle">Retry</text>
+  </g>
+  <g transform="translate(354 244)">
+    <rect class="row" width="152" height="34"/>
+    <rect class="row-active anim hidden scene-4" width="152" height="34"/>
+    <text class="row-text" x="76" y="22" text-anchor="middle">Cache</text>
+  </g>
+  <g transform="translate(354 286)">
+    <rect class="row" width="152" height="34"/>
+    <rect class="row-active anim hidden scene-5" width="152" height="34"/>
+    <text class="row-text" x="76" y="22" text-anchor="middle">Broadcast</text>
+  </g>
+
+  <!-- Nodes -->
+  <g transform="translate(690 30)">
+    <rect class="box" width="246" height="70"/>
+    <text class="name" x="18" y="29">Local node 1</text>
+    <text class="small" x="230" y="28" text-anchor="end">WS + HTTP</text>
+    <text class="mono anim hidden n1-old" x="36" y="52">#21 000 042</text>
+    <text class="mono anim n1-new" x="36" y="52">#21 000 043</text>
+    <circle class="fill-ok" cx="23" cy="48" r="5"/>
+    <text class="small text-ok" x="230" y="52" text-anchor="end">in sync</text>
+  </g>
+  <g transform="translate(690 120)">
+    <rect class="box" width="246" height="70"/>
+    <text class="name" x="18" y="29">Local node 2</text>
+    <text class="small" x="230" y="28" text-anchor="end">WS + HTTP</text>
+    <circle class="fill-wait" cx="23" cy="48" r="5"/>
+    <text class="mono" x="36" y="52">#20 998 310</text>
+    <text class="small text-wait" x="230" y="52" text-anchor="end">syncing</text>
+    <rect class="track" x="18" y="60" width="212" height="3"/>
+    <rect class="fill-wait" x="18" y="60" width="150" height="3"/>
+  </g>
+  <g transform="translate(690 210)">
+    <rect class="box" width="246" height="70"/>
+    <text class="name" x="18" y="29">Provider A</text>
+    <text class="small" x="230" y="28" text-anchor="end">HTTP</text>
+    <text class="mono anim hidden n3-old" x="36" y="52">#21 000 042</text>
+    <text class="mono anim n3-new" x="36" y="52">#21 000 043</text>
+    <g class="anim not-paused">
+      <circle class="fill-ok" cx="23" cy="48" r="5"/>
+      <text class="small text-ok" x="230" y="52" text-anchor="end">in sync</text>
+    </g>
+    <g class="anim hidden paused">
+      <rect class="alert" width="246" height="70"/>
+      <circle class="fill-err" cx="23" cy="48" r="5"/>
+      <text class="small text-err" x="230" y="52" text-anchor="end">429, paused</text>
+    </g>
+  </g>
+  <g transform="translate(690 300)">
+    <rect class="box" width="246" height="70"/>
+    <text class="name" x="18" y="29">Provider B</text>
+    <text class="small" x="230" y="28" text-anchor="end">WS</text>
+    <text class="mono anim hidden n4-old" x="36" y="52">#21 000 042</text>
+    <text class="mono anim n4-new" x="36" y="52">#21 000 043</text>
+    <circle class="fill-ok" cx="23" cy="48" r="5"/>
+    <text class="small text-ok" x="230" y="52" text-anchor="end">in sync</text>
+  </g>
+
+  <!-- Requests are black (white in the dark mode), replies are green, errors are red, and the squares are new blocks -->
+  <circle class="request packet anim hidden app-request" cx="224" cy="200" r="7"/>
+  <circle class="reply packet anim hidden app-reply" cx="224" cy="200" r="7"/>
+  <rect class="head packet anim hidden app-head" x="217" y="193" width="14" height="14"/>
+  <rect class="head packet anim hidden n1-head" x="513" y="193" width="14" height="14"/>
+  <circle class="request packet anim hidden n1-request" cx="520" cy="200" r="7"/>
+  <circle class="reply packet anim hidden n1-reply" cx="520" cy="200" r="7"/>
+  <rect class="head packet anim hidden n3-head" x="513" y="193" width="14" height="14"/>
+  <circle class="request packet anim hidden n3-request" cx="520" cy="200" r="7"/>
+  <circle class="reply packet anim hidden n3-reply" cx="520" cy="200" r="7"/>
+  <circle class="error packet anim hidden n3-error" cx="520" cy="200" r="7"/>
+  <rect class="head packet anim hidden n4-head" x="513" y="193" width="14" height="14"/>
+  <circle class="request packet anim hidden n4-request" cx="520" cy="200" r="7"/>
+  <circle class="reply packet anim hidden n4-reply" cx="520" cy="200" r="7"/>
+
+  <!-- Captions -->
+  <g class="anim no-static">
+    <text class="caption" x="480" y="426" text-anchor="middle">Fault Tolerant Load Balancer for Blockchain API</text>
+  </g>
+  <g class="anim hidden scene-1">
+    <text class="caption" x="480" y="426" text-anchor="middle">Knows the current state of every node</text>
+    <text class="details" x="480" y="454" text-anchor="middle">New blocks come over WebSocket or by polling, and clients can subscribe to them</text>
+  </g>
+  <g class="anim hidden scene-2">
+    <text class="caption" x="480" y="426" text-anchor="middle">Routes to a node that can answer</text>
+    <text class="details" x="480" y="454" text-anchor="middle">Skips nodes that are syncing or behind, and prefers WebSocket with a fallback to HTTP</text>
+  </g>
+  <g class="anim hidden scene-3">
+    <text class="caption" x="480" y="426" text-anchor="middle">Retries on another node</text>
+    <text class="details" x="480" y="454" text-anchor="middle">On a rate limit (429), a timeout or a lost connection the request goes to the next node</text>
+  </g>
+  <g class="anim hidden scene-4">
+    <text class="caption" x="480" y="426" text-anchor="middle">Answers from cache</text>
+    <text class="details" x="480" y="454" text-anchor="middle">Known blocks and transactions are served from memory or Redis, without calling a node</text>
+  </g>
+  <g class="anim hidden scene-5">
+    <text class="caption" x="480" y="426" text-anchor="middle">Broadcasts transactions</text>
+    <text class="details" x="480" y="454" text-anchor="middle">A new transaction is sent to several nodes, so it gets to the network even if one of them fails</text>
+  </g>
+</svg>

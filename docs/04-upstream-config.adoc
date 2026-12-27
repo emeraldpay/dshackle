@@ -17,16 +17,48 @@ Those protocols can be configures with additional security, TLS and authenticati
 
 - `ethereum`, `eth`
 - `ethereum-classic`, `etc`
-- `polygon`, `matic`
-- `holesky` (Testnet)
 - `sepolia` (Testnet)
 - `hoodi` (Testnet)
 
 === Bitcoin
 
 - `bitcoin`
-- `bitcoin-testnet-v3` (Testnet, Deprecated)
+- `bitcoin-testnet` (Testnet, Deprecated)
 - `bitcoin-testnet-v4` (Testnet)
+
+[#other-evm]
+=== Other EVM Blockchains
+
+An EVM-compatible blockchain without its own name, such as an Ethereum L2 or a sidechain, can be configured as `ethereum`.
+For example, for Base:
+
+[source,yaml]
+----
+cluster:
+  upstreams:
+    - id: base-node
+      blockchain: ethereum
+      disable-validation: true # <1>
+      methods:
+        enabled:
+          - name: eth_chainId # <2>
+            static: '"0x2105"'
+          - name: net_version
+            static: '"8453"'
+      connection:
+        ethereum:
+          rpc:
+            url: "https://base-rpc.publicnode.com"
+          ws:
+            url: "wss://base-rpc.publicnode.com"
+----
+<1> the validation checks the Chain ID of the node, and rejects a node with an ID other than Ethereum Mainnet.
+Note that it also disables the check of peers and synchronization status
+<2> by default Dshackle answers these methods itself, with the values of Ethereum Mainnet.
+See <<static-methods>>
+
+All upstreams configured as `ethereum` are considered the same blockchain.
+So a separate instance of Dshackle is needed for each such blockchain, and it cannot be combined with Ethereum Mainnet.
 
 === Notes on upstream configuration
 
@@ -158,17 +190,13 @@ Where `primary` and `secondary` are considered here a _standard_ upstreams, and 
 I.e. the Dshackle always starts with making requests to standard upstreams.
 If all of them failed, if responses are inconsistent (ex. for `eth_getTransactionCount`), or when it needs to broadcast to a wider network (`sendrawtransaction`), then upstreams with role `fallback` comes to use.
 
-The internal request order is (goes to next only if all upstreams on current step a not available or failed):
+The internal request order is (goes to next only if all upstreams on current step are not available or failed):
 
 1. tries with primary upstreams
-2. tries with secondary upstream
-3. ... delay (100ms at first, increased each iteration)
-4. tries with primary upstreams
-5. tries with secondary upstream
-6. tries with fallback upstreams
-7. ... go to step 3
+2. tries with secondary upstreams
+3. tries with fallback upstreams
 
-Steps 3-6 are repeated until a valid response received, or a timeout for the original request is reached.
+If none of them gave a valid response, the client gets an error.
 
 In general:
 
@@ -185,9 +213,9 @@ Options (default or as part of upstream config):
 
 | `disable-validation` | false | if `true` then Dshackle will not try to verify status of the upstream (could be useful for a trusted cloud
 provider such as Infura, but disabling it is not recommended for a normal node)
-| `min-peers` | 3 | specify minimum amount of connected peers, Dshackle will not use upstream with less than specified number
+| `min-peers` | 1 | specify minimum amount of connected peers, Dshackle will not use upstream with less than specified number
 | `timeout` | 60 | timeout in seconds after which request to the upstream will be discarded (and may be retried on an another upstream)
-| `balance` | `true` for ethereum, `false` for bitcoin | specify if this node should be used to fetch balance for an address
+| `balance` | `false` | specify if this Bitcoin node should be used to fetch balance for an address. Ethereum balances are available without it
 |===
 
 === Connection type
@@ -203,9 +231,11 @@ Dshackle currently supports
 .By default, a bitcoin upstream allows call to the following JSON RPC methods:
 - `getbestblockhash`
 - `getblock`
+- `getblockhash`
 - `getblocknumber`
 - `getblockcount`
 - `gettransaction`
+- `getmemorypool`
 - `getrawmempool`
 - `getrawtransaction`
 - `gettxout`
@@ -214,7 +244,6 @@ Dshackle currently supports
 - `sendrawtransaction`
 
 .Plus following methods are answered directly by Dshackle
-- `getmemorypool`
 - `getconnectioncount`
 - `getnetworkinfo`
 
@@ -247,6 +276,7 @@ Dshackle currently supports
 
 .Plus following methods are answered directly by Dshackle
 - `net_version`
+- `eth_chainId`
 - `net_peerCount`
 - `net_listening`
 - `web3_clientVersion`
@@ -279,6 +309,7 @@ If a client requests to execute method `trace_transaction` then it will be sched
 
 NOTE: It's especially useful when used together with upstream labels.If an archive upstream has label `archive: true` it's possible to specify that the client wants to execute method `trace_transaction` only on an archive node(s), which has complete historical data for tracing.
 
+[#static-methods]
 === Static Methods
 
 You can overwrite existing methods or add new ones using a static response:

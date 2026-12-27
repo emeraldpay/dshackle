@@ -5,7 +5,7 @@ ifdef::env-github[]
 endif::[]
 :version: 0.18.0
 :version-short: 0.18
-:link-docs: https://github.com/emeraldpay/dshackle/tree/release/v{version-short}/docs
+:link-docs: https://github.com/emeraldpay/dshackle/tree/v{version}/docs
 
 image:https://github.com/emeraldpay/dshackle/workflows/Tests/badge.svg["Unit Tests"]
 image:https://codecov.io/gh/emeraldpay/dshackle/branch/master/graph/badge.svg["Codecov",link="https://codecov.io/gh/emeraldpay/dshackle"]
@@ -18,50 +18,144 @@ image:https://img.shields.io/discord/1107840420240707704?style=flat-square[Disco
 [.lead]
 _Emerald Dshackle is a Fault Tolerant Load Balancer for Blockchain API._
 
-Its primary goal is to ensure reliable routing to multiple nodes, executing each request on a suitable provider.
-This is achieved by evaluating various node characteristics including location, state, current height, and the RPC methods it can offer.
+Dshackle is an L7 proxy between applications and blockchain nodes.
+It connects to multiple upstreams, tracks their state (availability, height, sync status, peers), and routes each request to an upstream that can serve it.
+The upstreams may be your own nodes, such as Geth, Erigon or Bitcoind, or public providers, such as Infura or QuickNode.
 
-It tries to recover from connection errors, faulty nodes, invalid responses, etc.
-If an upstream node lags behind, loses peers below the minimum requirement, initiates a resync, or goes offline, Dshackle temporarily removes it from the request pool.
-Dshackle reinstates the connection to the node once the upstream issue is resolved.
+image::dshackle-intro.svg[alt="How Dshackle routes, retries, caches and broadcasts requests",width=100%,align="center"]
 
-The upstreams may be blockchain nodes such as Bitcoind, Geth, Parity, or public providers like Infura, QuickNode, etc.
-It continuously checks their availability and the network's current status, executing commands while ensuring the response is consistent and data is successfully broadcast to the network.
+== Features
 
-Provides:
+- JSON RPC proxy for Ethereum and Bitcoin, over HTTP and WebSocket
+- gRPC API with additional methods: balance and transaction tracking, fee estimation, upstream selection by labels, signed responses
+- Routing based on the upstream state, height and available methods
+- Failover and retry, with `primary`, `secondary` and `fallback` roles for upstreams
+- Request limits per upstream
+- Cache for blocks and transactions, in memory and Redis (optional)
+- Subscriptions (`newHeads`, `logs`, `newPendingTransactions`) aggregated from multiple upstreams
+- TLS with optional client certificate authentication
+- Prometheus metrics, health check, access and request logs
 
-- Standard Bitcoin and Ethereum JSON RPC API over both HTTP and WebSocket
-- An advanced gRPC-based API, featuring upstream selection, asynchronous execution, and more.
-- **Secure** TLS with optional client authentication
-- Blockchain-aware edge **caching**, in memory and Redis
-- Intelligent routing based on **data availability** (peers, height, sync status)
-- **Data consistency**, always providing the most up-to-date state
-- Automatic **failover** and retry
-- Separate public blockchain nodes from your internal servers
+Supported blockchains:
 
-Blockchains support:
+- Ethereum, and testnets Sepolia and Hoodi
+- Ethereum Classic
+- Bitcoin, and Bitcoin Testnet
 
-- Ethereum and Ethereum Classic
-- Various Ethereum testnets
-- Bitcoin
-- Bitcoin testnets
+Other EVM blockchains (Base, Arbitrum, Optimism, Polygon, BNB Chain, etc.) don't have their own names, but can be configured as `ethereum`, see link:docs/04-upstream-config.adoc#other-evm[Other EVM Blockchains].
+Non-EVM blockchains, except Bitcoin, are not supported.
 
-image::dshackle-intro.png[alt="",width=80%,align="center"]
+== Difference from an HTTP Load Balancer
 
-WARNING: The project is still under development, please use with caution.
+A generic load balancer (Nginx, HAProxy, etc.) checks only that a node responds.
+A blockchain node may respond with `200 OK` while it's behind the network, on another side of a fork, or doesn't have the requested block yet, in which case the result is `null`.
+Balancing between such nodes gives inconsistent results.
+
+Dshackle routes a request depending on its method and the current state of each upstream.
+
+== Request Routing
+
+An upstream is selected by:
+
+- *Role*: `primary` upstreams are used first, then `secondary`, and `fallback` only when the others have failed.
+Within the same role the requests are distributed as Round Robin.
+For example, local nodes can be `primary`, and external providers `fallback`
+- *Method*: a request goes only to upstreams that have the method enabled.
+Methods such as `debug_*`, `trace_*` or `eth_sendBundle` are enabled per upstream, and any default method can be disabled
+- *Height*: a request for a specific block goes to upstreams that already have it.
+For `latest` it depends on the method: `eth_getBalance` requires an upstream at the current height, and `eth_call` by default accepts a small lag, which can be changed with the `quorum` option
+- *Labels*: a gRPC request can select upstreams by their labels
+
+Some methods use multiple upstreams:
+
+- `eth_sendRawTransaction` is sent to several upstreams in parallel
+- `eth_getTransactionCount` is requested from several upstreams, and the highest value is returned
+
+Subscriptions are not tied to a single upstream:
+
+- `newHeads` provides a block as soon as any of the upstreams has it.
+Missing blocks are filled in, including after a reorg
+- `newPendingTransactions` merges transactions from all upstreams connected by WebSocket, without duplicates
+- `logs` are provided for each new block
+
+.Example: transactions go only to a private endpoint, and `eth_call` only to nodes at the current height
+[source,yaml]
+----
+cluster:
+  upstreams:
+    - id: local-node
+      blockchain: ethereum
+      role: primary
+      methods:
+        enabled:
+          - name: eth_call
+            quorum: not_lagging
+          - name: debug_traceCall
+        disabled:
+          - name: eth_sendRawTransaction
+      connection:
+        ethereum:
+          rpc:
+            url: "http://192.168.1.100:8545"
+          ws:
+            url: "ws://192.168.1.100:8546"
+    - id: private-relay
+      blockchain: ethereum
+      role: fallback
+      methods:
+        enabled:
+          - name: eth_call
+            quorum: not_lagging
+      connection:
+        ethereum:
+          rpc:
+            url: "https://rpc.mevblocker.io"
+----
+
+See link:docs/04-upstream-config.adoc[Upstreams Configuration] and link:docs/09-quorum-and-selectors.adoc[Quorum and Selectors].
+
+== Failure Handling
+
+[cols="2,5"]
+|===
+| Case | Behavior
+
+| Upstream is down, or a request timed out
+| The request is retried on the next upstream.
+If only the WebSocket connection is lost, HTTP of the same upstream is used until it's reconnected
+
+| Upstream is behind
+| Excluded from requests for the latest state.
+If it's too far behind (a few blocks, depending on the blockchain), it's considered as syncing and excluded from all requests until it catches up
+
+| Upstream responds with HTTP 429
+| The request is retried on the next upstream.
+The upstream is paused, and the pause gets longer each time it refuses again (from seconds to a few minutes)
+
+| `null` for `eth_getBlockByHash`
+| The request is retried on another upstream
+
+| Upstreams are on different forks
+| The fork is chosen by the total work for Proof-of-Work, and by the configured upstream priority for Proof-of-Stake.
+Upstreams on the other fork are excluded from requests for the blocks after the fork
+
+| All upstreams are down
+| The client gets an error, and the health check (if configured) responds with 503
+|===
+
+Errors that belong to the request, such as a reverted call, are returned to the client without a retry.
 
 == Quick Start
 
-=== Configuration
+The example uses public endpoints, which don't require an API key.
 
 Create file `dshackle.yaml` with the following content:
 
 [source,yaml]
 ----
 version: v1
+host: 0.0.0.0
 port: 2449
-tls:
-  enabled: false
 
 proxy:
   host: 0.0.0.0
@@ -69,196 +163,83 @@ proxy:
   routes:
     - id: eth
       blockchain: ethereum
-    - id: sepolia
-      blockchain: sepolia
     - id: btc
       blockchain: bitcoin
 
 cluster:
   upstreams:
-    - id: infura-eth
+    - id: publicnode-eth
       blockchain: ethereum
       connection:
         ethereum:
           rpc:
-            url: "https://mainnet.infura.io/v3/${INFURA_USER}"
+            url: "https://ethereum-rpc.publicnode.com"
           ws:
-            url: "wss://mainnet.infura.io/ws/v3/${INFURA_USER}"
-    - id: infura-sepolia
-      blockchain: sepolia
+            url: "wss://ethereum-rpc.publicnode.com"
+    - id: mevblocker-eth
+      blockchain: ethereum
       connection:
         ethereum:
           rpc:
-            url: "https://sepolia.infura.io/v3/${INFURA_USER}"
-          ws:
-            url: "wss://sepolia.infura.io/ws/v3/${INFURA_USER}"
-    - id: bitcoin-main
+            url: "https://rpc.mevblocker.io"
+    - id: publicnode-btc
       blockchain: bitcoin
       connection:
         bitcoin:
           rpc:
-            url: "http://localhost:8332"
-            basic-auth:
-              username: bitcoin
-              password: mypassword
-----
-
-Which sets the following:
-
-- gRPC access through 0.0.0.0:2449
-** TLS security is disabled (_please don't use in production!_)
-- JSON RPC access through 0.0.0.0:8545 (both HTTP and WebSocket)
-** proxy requests to Ethereum and Sepolia upstreams
-** request path for Ethereum Mainnet is `/eth`, `/sepolia` for Sepolia Testnet, and `/btc` for bitcoin
-** i.e. call Ethereum Mainnet by `POST http://127.0.0.1:8545/eth` with JSON RPC payload
-- three upstreams, one for Ethereum Mainnet and another for Sepolia Testnet (both upstreams are configured to use Infura endpoint)
-- for Ethereum Mainnet it connects using JSON RPC and WebSocket connections,
-- for Bitcoin Mainnet only JSON RPC is used
-- `${INFURA_USER}` will be provided through environment variable
-
-Please note that you can configure many upstreams for a single blockchains.
-If there is more than one upstream, then Dshackle routes requests to them as Round Robin.
-If one of them becomes unavailable, Dshackle continues to use only active nodes.
-
-I.e., you can set up a node in the local network, plus Infura with `role: fallback`.
-If anything happened to your local node, you still have access to a consistent state of the Ethereum blockchain via Infura.
-
-{link-docs}[See full documentations].
-
-==== Run docker image
-
-Official Docker image you can find at: https://hub.docker.com/r/emeraldpay/dshackle[emeraldpay/dshackle]
-
-.Setup Infura username
-[source,bash]
-----
-export INFURA_USER=...
+            url: "https://bitcoin-rpc.publicnode.com"
 ----
 
 .Run Dshackle
 [source,bash,subs="attributes"]
 ----
-docker run -p 2449:2449 -p 8545:8545 -v $(pwd):/etc/dshackle -e "INFURA_USER=$INFURA_USER" emeraldpay/dshackle:{version-short}
+docker run -p 2449:2449 -p 8545:8545 -v $(pwd):/etc/dshackle emeraldpay/dshackle:{version-short}
 ----
 
-Now it listens on port 2449 at the localhost and can be connected from any gRPC compatible client.
-Tools such as https://github.com/fullstorydev/grpcurl[gRPCurl] can automatically parse protobuf definitions and connect to it (actual Protobuf sources are located in a separate repository which you can find at https://github.com/emeraldpay/proto)
-
-Alternatively you can connect to port 8545 with traditional JSON RPC requests
-
-==== Access using JSON RPC over HTTP
-
-Dshackle implements standard JSON RPC interface, providing additional caching layer, upstream readiness/liveness checks, retry and other features for building Fault Tolerant services.
-
-.Request using Curl
+.Request the balance of an address
 [source,bash]
 ----
 curl --request POST \
   --url http://localhost:8545/eth \
   --header 'content-type: application/json' \
-  --data '{"jsonrpc":"2.0", "method":"eth_getBalance", "id":1, "params":["0x690b2bdf41f33f9f251ae0459e5898b856ed96be", "latest"]}'
+  --data '{"jsonrpc":"2.0", "method":"eth_getBalance", "id":1, "params":["0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", "latest"]}'
 ----
 
 .Output
-[source,bash]
+[source,json]
 ----
-{"jsonrpc":"2.0","id":1,"result":"0x72fa5e0181"}
+{"jsonrpc":"2.0","id":1,"result":"0x1d1cbd94650855f253b9d"}
 ----
 
-==== Access using JSON RPC over WebSocket
+Requests to Ethereum are distributed between two upstreams as Round Robin.
+Bitcoin is available at `http://localhost:8545/btc`.
 
-Or the same Proxy URL can be accessed through WebSocket
+The same URL accepts WebSocket connections:
 
 [source,bash]
 ----
 websocat ws://localhost:8545/eth
+> {"jsonrpc":"2.0", "id": 1, "method": "eth_subscribe", "params": ["newHeads"]}
 ----
 
-Then make RPC calls or subscriptions:
+NOTE: Public endpoints have strict rate limits, use them only for testing.
+To configure other upstreams see {link-docs}/04-upstream-config.adoc[Upstreams Configuration].
 
-----
-> | {"jsonrpc":"2.0", "id": 1, "method": "eth_subscribe", "params": ["newHeads"]}
+=== gRPC API
 
-< | {"jsonrpc":"2.0","id":1,"result":"1f8"}
-< | {"jsonrpc":"2.0","method":"eth_subscription","params":{"subscription":"1f8","result":{....}}}
-----
+The gRPC API is available on port 2449.
+The Protobuf definitions are at https://github.com/emeraldpay/emerald-grpc
 
-==== Access using gRPC
+See link:docs/02-quick-start.adoc[examples] and {link-docs}/07-methods.adoc[gRPC Methods].
 
-NOTE: It's not necessary to use gRPC, as Dshackle can provide standard JSON RPC proxy, but Dshackle gRPC interface improves performance and provides additional features.
+== Monitoring
 
-Dshackle provides a custom gRPC based API, which provides additional methods and other features such as streaming responses.
-Please refer to the documentation: {link-docs}/07-methods.adoc[gRPC Methods]
-The Protobuf definitions could be found in link:proto/[./proto].
+- Prometheus metrics, by default at `http://127.0.0.1:8081/metrics`
+- link:dashboard/dshackle.json[Grafana dashboard] and link:dashboard/alerts/dshackle.yml[alert rules]
+- HTTP health check, compatible with Kubernetes probes
+- Access log (requests from clients) and request log (requests to upstreams) in JSON Lines format
 
-.Connect and listen for new blocks on Ethereum Mainnet
-[source,bash]
-----
-grpcurl -import-path ./proto/ -proto blockchain.proto -d '{\"type\": 100}' -plaintext 127.0.0.1:2449 emerald.Blockchain/SubscribeHead
-----
-
-`type: 100` specifies the blockchain id, and 100 means Ethereum Mainnet. `1` is for Bitcoin Mainnet.
-There we use Ethereum because it creates new blocks every 14 seconds, which works better for demo purposes, but the same request applied to Bitcoin as well.
-
-.Output would be like
-----
-{
-  "chain": "CHAIN_ETHEREUM",
-  "height": 8396159,
-  "blockId": "fc58a258adccc94466ae967b1178eea721349b0667f59d5fe1b0b436460bce75",
-  "timestamp": 1566423564000,
-  "weight": "AnMcf2VJB5kOSQ=="
-}
-{
-  "chain": "CHAIN_ETHEREUM",
-  "height": 8396160,
-  "blockId": "787899711b862b77df8d2faa69de664048598265a9f96abf178d341076e200e0",
-  "timestamp": 1566423574000,
-  "weight": "AnMch35tO6hSGg=="
-}
-...
-...
-----
-
-The output above is for a _streaming subscription_ to all new blocks on the Ethereum Mainnet.
-
-It's one of the services provided by Dshackle, in addition to standard methods provided by RPC JSON of underlying nodes.
-
-.You can also subscribe to balances changes of the balance on an address:
-[source,bash]
-----
-grpcurl -import-path ./proto/ -proto blockchain.proto -d '{\"asset\": {\"chain\": \"100\", \"code\": \"ether\"}, \"address\": {\"address_single\": {\"address\": \"0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2\"}}}' -plaintext 127.0.0.1:2449 emerald.Blockchain/SubscribeBalance
-----
-
-.and see how balance of the contract responsible for Wrapped Ether is changing:
-----
-{
-  "asset": {
-    "chain": "CHAIN_ETHEREUM",
-    "code": "ETHER"
-  },
-  "address": {
-    "address": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
-  },
-  "balance": "2410941696896999943701015"
-}
-{
-  "asset": {
-    "chain": "CHAIN_ETHEREUM",
-    "code": "ETHER"
-  },
-  "address": {
-    "address": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
-  },
-  "balance": "2410930748488073834320430"
-}
-...
-----
-
-The balance subscription works with main coin (_ether_, _bitcoin_), or with tokens like ERC-20 if configured additionally.
-See link:{link-docs}/reference-configuration.adoc[Configuration Reference].
-
-See other enhanced methods in the link:{link-docs}/07-methods.adoc[Documentation for Enhanced Methods].
+See {link-docs}/06-monitoring.adoc[Logging & Monitoring].
 
 == Documentation
 
@@ -297,7 +278,7 @@ https://github.com/emeraldpay/emerald-api-js
 [source,json]
 ----
 "dependencies": {
-    "@emeraldpay/api-node": "0.3.2",
+    "@emeraldpay/api-node": "0.7.0"
 }
 ----
 
@@ -310,7 +291,8 @@ WARNING: The code in `master` branch is considered a development version, which 
 === Setting up environment
 
 Dshackle is written in Rust.
-Follow the https://rustup.rs/[Rustup] to setup the environment
+Follow the https://rustup.rs/[Rustup] to setup the environment.
+The build also needs the Protobuf compiler, `protoc`.
 
 === Build Dshackle
 
@@ -321,7 +303,7 @@ Follow the https://rustup.rs/[Rustup] to setup the environment
 cargo build --release
 ----
 
-You can find a redistributable zip in `target/release`
+The binary is `target/release/dshackle`
 
 ==== Make a Docker distribution
 

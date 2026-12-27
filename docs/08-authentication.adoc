@@ -136,14 +136,12 @@ certificate as described below
 
 [source,yaml]
 ----
-version: v1
 cluster:
   upstreams:
-    - id: ds
-      provider: dshackle
+    - id: dshackle-1
       connection:
         dshackle:
-          url: https://127.0.0.1:3449
+          url: https://127.0.0.1:2449
           tls:
             ca: ca.myhost.dev.crt
             certificate: client_1.crt
@@ -175,9 +173,9 @@ Dshackle exchanges the token for a short-lived JWT on the first call to the upst
 The first call within the last minute of the JWT renews it, with the refresh token it received alongside, or by authenticating with the Auth Token again if the refresh is rejected.
 A connection without calls in that minute renews the JWT on its next call, and a JWT the upstream rejects before it expires (e.g. revoked) is replaced the same way.
 
-If the upstream rejects the token at the start, Dshackle starts without its blockchains and keeps reconnecting: after 10 seconds, then doubling the wait up to 5 minutes.
+If the upstream rejects the token at the start, Dshackle starts without its blockchains and keeps reconnecting, with a longer wait after each failed attempt.
 Its blockchains are added as soon as the token is accepted.
-If it rejects the token later, the upstream is taken out of rotation the same way as one answering HTTP `401`, for 10 seconds and then doubling up to 5 minutes, until it accepts the token again.
+If it rejects the token later, the upstream is taken out of rotation the same way as one answering HTTP `401`, with a longer pause after each refusal, until it accepts the token again.
 
 === Server TLS configuration
 

@@ -175,6 +175,12 @@ So it may be after the `request.start` time.
 - `queueTime` - the time between _start_ and _execute_ moments, in milliseconds
 - `requestTime` - the time between _execute_ and _complete_ moments, in milliseconds
 
+== Application Log
+
+Dshackle writes its own log to the standard output, with the level `INFO` by default.
+To change it use the environment variable `RUST_LOG` with the name of the module, for example `RUST_LOG=dshackle=debug`.
+A level without a name, such as `RUST_LOG=debug`, has no effect.
+
 == Prometheus Metrics
 
 By default, Dshackle provides Prometheus metrics on `http://127.0.0.1:8081/metrics`.
@@ -185,7 +191,6 @@ To configure the metrics use:
 ----
 monitoring:
   enabled: true
-  jvm: false
   extended: false
   prometheus:
     enabled: true
@@ -194,8 +199,7 @@ monitoring:
     path: /status/prometheus
 ----
 
-Where `jvm` options enabled monitoring of the JVM internals, such as memory, GC, threads, etc.
-And `extended` enables additional metrics for query selectors, etc.
+Where `extended` enables additional metrics for query selectors, etc.
 
 Requests are measured on both sides of Dshackle:
 
@@ -314,6 +318,23 @@ NOTE: These replace the legacy `dshackle_upstreams_*` metrics. The legacy `dshac
 |===
 
 NOTE: It replaces the legacy `dshackle_forkwatch_status_bychain_total`, which also had the fork choice as a `type` label, and the statuses in uppercase.
+
+=== Upstream Selection
+
+Only with `extended` monitoring.
+
+[cols="2a,1a,5"]
+|===
+| Metric | Labels | Description
+
+| `dshackle_select_exist`
+| `chain`, `role`
+| Histogram of how many upstreams of each role (`primary`, `secondary`, `fallback`) were available for a request
+
+| `dshackle_select_tried`
+| `chain`
+| Histogram of how many upstreams were called to get a response
+|===
 
 === Log Pipeline
 
