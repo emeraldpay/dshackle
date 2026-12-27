@@ -24,6 +24,12 @@ upstreams:
           quorum: not_empty
 ----
 
+The same way the quorum can be changed for a standard method.
+For example, `eth_call` by default accepts an upstream with a small lag, and with `quorum: not_lagging` it goes only to upstreams at the current height.
+
+NOTE: The quorum applies to the whole blockchain, and is taken from the first upstream which has the method.
+So set the same value for all upstreams of that blockchain.
+
 == Selectors
 
 A selector limits a request to the upstreams with particular labels.

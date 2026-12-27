@@ -11,7 +11,7 @@ Example use cases:
 
 - Read a _transaction_ - Dshackle tries to find it on different nodes and retries until it's found or there is a consistent answer from upstreams that the transaction doesn't exist
 - Get _nonce_ to send a transaction - Dshackle makes sure it finds the highest value across several nodes
-- Send _transaction_ - Dshackle distributes it to several nodes
+- Send _transaction_ - Dshackle distributes it to several nodes in parallel
 
 Availability and fault tolerance:
 

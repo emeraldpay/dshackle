@@ -32,7 +32,7 @@ image::dshackle-intro.svg[alt="How Dshackle routes, retries, caches and broadcas
 - Failover and retry, with `primary`, `secondary` and `fallback` roles for upstreams
 - Request limits per upstream
 - Cache for blocks and transactions, in memory and Redis (optional)
-- Subscriptions (`newHeads`, `logs`, etc.) aggregated from multiple upstreams
+- Subscriptions (`newHeads`, `logs`, `newPendingTransactions`) aggregated from multiple upstreams
 - TLS with optional client certificate authentication
 - Prometheus metrics, health check, access and request logs
 
@@ -51,14 +51,68 @@ A generic load balancer (Nginx, HAProxy, etc.) checks only that a node responds.
 A blockchain node may respond with `200 OK` while it's behind the network, on another side of a fork, or doesn't have the requested block yet, in which case the result is `null`.
 Balancing between such nodes gives inconsistent results.
 
-Dshackle handles the requests depending on the method and the state of the blockchain:
+Dshackle routes a request depending on its method and the current state of each upstream.
 
-- Requests for the latest state (ex. `eth_getBalance`) are routed only to upstreams at the current height
+== Request Routing
+
+An upstream is selected by:
+
+- *Role*: `primary` upstreams are used first, then `secondary`, and `fallback` only when the others have failed.
+Within the same role the requests are distributed as Round Robin.
+For example, local nodes can be `primary`, and external providers `fallback`
+- *Method*: a request goes only to upstreams that have the method enabled.
+Methods such as `debug_*`, `trace_*` or `eth_sendBundle` are enabled per upstream, and any default method can be disabled
+- *Height*: a request for a specific block goes to upstreams that already have it.
+For `latest` it depends on the method: `eth_getBalance` requires an upstream at the current height, and `eth_call` by default accepts a small lag, which can be changed with the `quorum` option
+- *Labels*: a gRPC request can select upstreams by their labels
+
+Some methods use multiple upstreams:
+
+- `eth_sendRawTransaction` is sent to several upstreams in parallel
 - `eth_getTransactionCount` is requested from several upstreams, and the highest value is returned
-- `eth_sendRawTransaction` is sent to several upstreams
-- Cached blocks and transactions are evicted when they are replaced in the blockchain
 
-See link:docs/09-quorum-and-selectors.adoc[Quorum and Selectors].
+Subscriptions are not tied to a single upstream:
+
+- `newHeads` provides a block as soon as any of the upstreams has it.
+Missing blocks are filled in, including after a reorg
+- `newPendingTransactions` merges transactions from all upstreams connected by WebSocket, without duplicates
+- `logs` are provided for each new block
+
+.Example: transactions go only to a private endpoint, and `eth_call` only to nodes at the current height
+[source,yaml]
+----
+cluster:
+  upstreams:
+    - id: local-node
+      blockchain: ethereum
+      role: primary
+      methods:
+        enabled:
+          - name: eth_call
+            quorum: not_lagging
+          - name: debug_traceCall
+        disabled:
+          - name: eth_sendRawTransaction
+      connection:
+        ethereum:
+          rpc:
+            url: "http://192.168.1.100:8545"
+          ws:
+            url: "ws://192.168.1.100:8546"
+    - id: private-relay
+      blockchain: ethereum
+      role: fallback
+      methods:
+        enabled:
+          - name: eth_call
+            quorum: not_lagging
+      connection:
+        ethereum:
+          rpc:
+            url: "https://rpc.mevblocker.io"
+----
+
+See link:docs/04-upstream-config.adoc[Upstreams Configuration] and link:docs/09-quorum-and-selectors.adoc[Quorum and Selectors].
 
 == Failure Handling
 
