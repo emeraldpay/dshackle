@@ -146,7 +146,10 @@ fn expected_chain_id(chain: TargetBlockchain, methods: &ConfiguredMethods) -> Op
     let Some(configured) = methods.hardcoded_response(&"eth_chainId".into()) else {
         return evm_chain_id(chain);
     };
-    let chain_id = parse_hex_quantity(configured.get());
+    let chain_id = serde_json::from_str::<String>(configured.get())
+        .ok()
+        .as_deref()
+        .and_then(parse_hex_quantity);
     if chain_id.is_none() {
         // The override still says it's not the standard chain, so comparing
         // with the standard id would reject a correct node.
@@ -384,12 +387,17 @@ mod tests {
 
     #[tokio::test]
     async fn node_not_matching_static_chain_id_is_unavailable() {
-        let validator = validator_with_static_chain_id("\"0x2105\"");
+        // Clients get the same id for each of them, so each must be verified;
+        // a value the validator can't read would skip the check instead
+        for value in ["\"0x2105\"", "0x2105", r#""\u0030x2105""#] {
+            let validator = validator_with_static_chain_id(value);
 
-        assert_eq!(
-            validator.validate(&StubUpstream::healthy()).await, // Mainnet
-            UpstreamAvailability::Unavailable
-        );
+            assert_eq!(
+                validator.validate(&StubUpstream::healthy()).await, // Mainnet
+                UpstreamAvailability::Unavailable,
+                "static value {value}"
+            );
+        }
     }
 
     #[tokio::test]
