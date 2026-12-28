@@ -14,6 +14,7 @@
 
 //! Access log and request log configuration.
 
+use crate::config::text_values::deserialize_flattened;
 use serde::Deserialize;
 
 /// Configuration for logging client requests (egress / access log).
@@ -23,7 +24,7 @@ pub struct AccessLogConfig {
     pub enabled: bool,
     #[serde(alias = "includeMessages", rename = "include-messages")]
     pub include_messages: bool,
-    #[serde(flatten)]
+    #[serde(flatten, deserialize_with = "deserialize_flattened")]
     pub target: LogTargetConfig,
 }
 
@@ -44,7 +45,7 @@ pub struct RequestLogConfig {
     pub enabled: bool,
     #[serde(alias = "includeParams", rename = "include-params")]
     pub include_params: bool,
-    #[serde(flatten)]
+    #[serde(flatten, deserialize_with = "deserialize_flattened")]
     pub target: LogTargetConfig,
 }
 

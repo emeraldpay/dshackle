@@ -21,6 +21,7 @@ use crate::config::log::{AccessLogConfig, RequestLogConfig};
 use crate::config::monitoring::MonitoringConfig;
 use crate::config::proxy::ProxyConfig;
 use crate::config::signature::SignatureConfig;
+use crate::config::text_values;
 use crate::config::tls::ServerTlsConfig;
 use crate::config::tokens::{self, RawTokenConfig, TokenConfig};
 use crate::config::upstreams::{RawUpstreamsConfig, UpstreamsConfig};
@@ -121,7 +122,7 @@ fn parse_main_config(yaml: &str, config_dir: &Path) -> Result<MainConfig> {
     let mut value: serde_yaml::Value = serde_yaml::from_str(yaml).context("parsing YAML")?;
     env::substitute_in_yaml(&mut value);
 
-    let raw: RawMainConfig = serde_yaml::from_value(value).context("deserializing config")?;
+    let raw: RawMainConfig = text_values::from_value(value).context("deserializing config")?;
 
     // Process upstreams (cluster section) with file includes
     let upstreams = match raw.cluster {
@@ -188,7 +189,7 @@ impl std::str::FromStr for UpstreamsConfig {
         env::substitute_in_yaml(&mut value);
 
         let raw: RawUpstreamsConfig =
-            serde_yaml::from_value(value).context("deserializing upstreams config")?;
+            text_values::from_value(value).context("deserializing upstreams config")?;
 
         raw.try_into()
     }
