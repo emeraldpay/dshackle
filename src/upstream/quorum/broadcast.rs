@@ -16,31 +16,65 @@
 //! propagation, then return the first txid we got back (or, if no upstream
 //! accepted it, the most informative error response).
 //!
-//! Used for `eth_sendRawTransaction` and `sendrawtransaction`. After
+//! Used for `eth_sendRawTransaction` and `sendrawtransaction`. The upstreams
+//! are called in parallel, so a slow one doesn't delay the others. After
 //! `target_calls` upstreams have been attempted, the quorum resolves with
 //! whichever response is most useful to the client.
 
 use crate::jsonrpc::JsonRpcResponse;
 use crate::upstream::id::UpstreamId;
-use crate::upstream::quorum::{CallQuorum, QuorumOutcome};
+use crate::upstream::quorum::{CallQuorum, QuorumOutcome, is_unavailable_status};
 use crate::upstream::traits::{RpcUpstream, UpstreamError};
+use std::sync::Arc;
 
 const DEFAULT_TARGET: usize = 3;
 
+/// How much a refusal tells the client about the transaction, the most
+/// useful first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum RefusalKind {
+    /// The node processed the call, and this is its answer, e.g. "nonce too low".
+    Answered,
+    /// The call failed on the way (timeout, rate limit, etc.), and it's not
+    /// known what the node thinks of the transaction.
+    NotProcessed,
+}
+
+impl From<&UpstreamError> for RefusalKind {
+    fn from(error: &UpstreamError) -> Self {
+        match error {
+            // Bitcoin nodes send their reason with HTTP 500, but the same
+            // error with a status like 429 comes from the provider
+            UpstreamError::Rejected { status, .. } if !is_unavailable_status(*status) => {
+                RefusalKind::Answered
+            }
+            _ => RefusalKind::NotProcessed,
+        }
+    }
+}
+
+/// An outcome without a txid. It's what the client gets if no upstream
+/// accepted the transaction.
+struct Refusal {
+    kind: RefusalKind,
+    /// Position of the upstream in the order of preference.
+    position: usize,
+    outcome: Result<(JsonRpcResponse, UpstreamId), UpstreamError>,
+}
+
 /// Broadcasts to up to `target_calls` upstreams; resolves once that many
-/// have answered. Mirrors the legacy `BroadcastQuorum`.
+/// have answered. Follows the legacy `BroadcastQuorum`, except that legacy sent
+/// to the next upstream only after the previous one had answered.
 pub struct BroadcastQuorum {
     target_calls: usize,
     calls: usize,
     /// First successful txid response, kept verbatim to forward to the client.
     txid_response: Option<(JsonRpcResponse, UpstreamId)>,
     resolved_source: Option<UpstreamId>,
-    /// First non-success response (e.g. "transaction already known"). Used as
-    /// a fallback when no upstream accepted the broadcast — the client is
-    /// better served by the upstream's error message than by a generic one.
-    fallback_response: Option<(JsonRpcResponse, UpstreamId)>,
-    /// Last transport-level error, used only when nothing else is available.
-    last_transport_error: Option<UpstreamError>,
+    /// The most useful of the refusals so far.
+    refusal: Option<Refusal>,
+    /// The upstreams from the most to the least preferred.
+    order: Vec<UpstreamId>,
 }
 
 impl BroadcastQuorum {
@@ -58,8 +92,35 @@ impl BroadcastQuorum {
             calls: 0,
             txid_response: None,
             resolved_source: None,
-            fallback_response: None,
-            last_transport_error: None,
+            refusal: None,
+            order: Vec::new(),
+        }
+    }
+
+    /// Keep the refusal if it's more useful than the current one. The time it
+    /// came doesn't matter: the slowest upstream is often just a timeout, and
+    /// the fastest one may be a fallback that doesn't support the method.
+    fn record_refusal(
+        &mut self,
+        kind: RefusalKind,
+        upstream: &UpstreamId,
+        outcome: Result<(JsonRpcResponse, UpstreamId), UpstreamError>,
+    ) {
+        let position = self
+            .order
+            .iter()
+            .position(|id| id == upstream)
+            .unwrap_or(self.order.len());
+        if self
+            .refusal
+            .as_ref()
+            .is_none_or(|current| (kind, position) < (current.kind, current.position))
+        {
+            self.refusal = Some(Refusal {
+                kind,
+                position,
+                outcome,
+            });
         }
     }
 }
@@ -75,6 +136,10 @@ impl CallQuorum for BroadcastQuorum {
         self.target_calls = self.target_calls.min(total).max(1);
     }
 
+    fn set_order(&mut self, upstreams: &[Arc<dyn RpcUpstream>]) {
+        self.order = upstreams.iter().map(|u| u.id().clone()).collect();
+    }
+
     fn reads_chain(&self) -> bool {
         false
     }
@@ -82,17 +147,18 @@ impl CallQuorum for BroadcastQuorum {
     fn record_response(&mut self, response: JsonRpcResponse, upstream: &dyn RpcUpstream) {
         self.calls += 1;
         // A successful broadcast returns the txid as a JSON string; anything
-        // else (error response, non-string result) is a fallback.
-        if self.txid_response.is_none() && response.result_as_string().is_some() {
-            self.txid_response = Some((response, upstream.id().clone()));
-        } else if self.fallback_response.is_none() {
-            self.fallback_response = Some((response, upstream.id().clone()));
+        // else (error response, non-string result) is a refusal.
+        let source = upstream.id().clone();
+        if response.result_as_string().is_none() {
+            self.record_refusal(RefusalKind::Answered, upstream.id(), Ok((response, source)));
+        } else if self.txid_response.is_none() {
+            self.txid_response = Some((response, source));
         }
     }
 
-    fn record_error(&mut self, error: &UpstreamError, _upstream: &dyn RpcUpstream) {
+    fn record_error(&mut self, error: &UpstreamError, upstream: &dyn RpcUpstream) {
         self.calls += 1;
-        self.last_transport_error = Some(error.clone());
+        self.record_refusal(error.into(), upstream.id(), Err(error.clone()));
     }
 
     fn is_resolved(&self) -> bool {
@@ -104,22 +170,23 @@ impl CallQuorum for BroadcastQuorum {
         self.calls >= self.target_calls && self.txid_response.is_none()
     }
 
+    fn answers_needed(&self) -> usize {
+        self.target_calls.saturating_sub(self.calls)
+    }
+
     fn take_outcome(&mut self) -> QuorumOutcome {
         if let Some((r, source)) = self.txid_response.take() {
             self.resolved_source = Some(source);
             return QuorumOutcome::Resolved(r);
         }
-        // No upstream returned a txid. Prefer to forward the upstream's own
-        // error response (it carries useful detail like "nonce too low") over
-        // a synthetic transport error.
-        if let Some((r, source)) = self.fallback_response.take() {
-            self.resolved_source = Some(source);
-            return QuorumOutcome::Resolved(r);
+        match self.refusal.take().map(|r| r.outcome) {
+            Some(Ok((r, source))) => {
+                self.resolved_source = Some(source);
+                QuorumOutcome::Resolved(r)
+            }
+            Some(Err(e)) => QuorumOutcome::Failed(e),
+            None => QuorumOutcome::Empty,
         }
-        if let Some(e) = self.last_transport_error.take() {
-            return QuorumOutcome::Failed(e);
-        }
-        QuorumOutcome::Empty
     }
 
     fn resolved_by(&self) -> Option<&UpstreamId> {
@@ -134,7 +201,6 @@ mod tests {
     use crate::upstream::availability::UpstreamAvailability;
     use crate::upstream::head::{Head, NoHead};
     use crate::upstream::state::UpstreamState;
-    use std::sync::Arc;
 
     static MOCK_STATE: std::sync::LazyLock<Arc<UpstreamState>> =
         std::sync::LazyLock::new(|| Arc::new(UpstreamState::new()));

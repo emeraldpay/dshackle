@@ -5,7 +5,7 @@ Dshackle has it preconfigured for the standard methods, for example:
 
 - `eth_getBalance` goes only to upstreams at the current head
 - `eth_getTransactionCount` is requested from several upstreams, and the largest value is used
-- `eth_sendRawTransaction` and `sendrawtransaction` are broadcast to several upstreams
+- `eth_sendRawTransaction` and `sendrawtransaction` are sent to three upstreams in parallel, or to all available if there are fewer
 
 For a method enabled in the upstream config the quorum can be set with:
 
