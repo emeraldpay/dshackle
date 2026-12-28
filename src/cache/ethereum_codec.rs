@@ -18,6 +18,8 @@
 //! - `eth_getBlockByHash(hash, false)` — block with tx hashes;
 //! - `eth_getBlockByHash(hash, true)` — full block, cached as block + txs and
 //!   re-assembled from those parts on a hit;
+//! - `eth_getBlockByNumber(height, _)` — the received block is cached by its
+//!   hash, but the call itself is never answered from the cache;
 //! - `eth_getTransactionByHash(hash)` — single transaction;
 //! - `eth_getTransactionReceipt(hash)` — transaction receipt.
 
@@ -43,6 +45,17 @@ impl CacheCodec for EthereumCacheCodec {
                     Some(CacheableCall::Block(hash))
                 }
             }
+            "eth_getBlockByNumber" => {
+                let arr = params.as_array()?;
+                if arr.first()?.as_str()? == "pending" {
+                    // Doesn't exist yet, and may never do
+                    None
+                } else if requests_full_transactions(arr.get(1)) {
+                    Some(CacheableCall::FullBlockByHeight)
+                } else {
+                    Some(CacheableCall::BlockByHeight)
+                }
+            }
             "eth_getTransactionByHash" => {
                 let arr = params.as_array()?;
                 Some(CacheableCall::Tx(arr.first()?.as_str()?.parse().ok()?))
@@ -57,9 +70,13 @@ impl CacheCodec for EthereumCacheCodec {
 
     fn parse_response(&self, call: &CacheableCall, raw_json: &str) -> Option<CacheUpdate> {
         match call {
-            CacheableCall::Block(_) => parse_eth_block(raw_json).map(CacheUpdate::Block),
-            CacheableCall::FullBlock(_) => ethereum_full_block::decompose(raw_json)
-                .map(|(block, txs)| CacheUpdate::FullBlock { block, txs }),
+            CacheableCall::Block(_) | CacheableCall::BlockByHeight => {
+                parse_eth_block(raw_json).map(CacheUpdate::Block)
+            }
+            CacheableCall::FullBlock(_) | CacheableCall::FullBlockByHeight => {
+                ethereum_full_block::decompose(raw_json)
+                    .map(|(block, txs)| CacheUpdate::FullBlock { block, txs })
+            }
             CacheableCall::Tx(_) => {
                 ethereum_full_block::parse_eth_tx(raw_json).map(CacheUpdate::Tx)
             }
@@ -159,9 +176,24 @@ mod tests {
     }
 
     #[test]
-    fn block_by_number_not_classified() {
+    fn block_by_number_classified_as_block_by_height() {
         let codec = EthereumCacheCodec;
-        let params = serde_json::json!(["0xc5043f", false]);
+        let classify = |params| codec.classify("eth_getBlockByNumber", &params);
+
+        assert_eq!(
+            classify(serde_json::json!(["0xc5043f", false])),
+            Some(CacheableCall::BlockByHeight)
+        );
+        assert_eq!(
+            classify(serde_json::json!(["0xc5043f", true])),
+            Some(CacheableCall::FullBlockByHeight)
+        );
+    }
+
+    #[test]
+    fn pending_block_not_classified() {
+        let codec = EthereumCacheCodec;
+        let params = serde_json::json!(["pending", false]);
         assert!(codec.classify("eth_getBlockByNumber", &params).is_none());
     }
 

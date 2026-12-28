@@ -19,12 +19,13 @@
 //! response is served directly; on a miss the request is delegated to the
 //! inner upstream and the result is cached for future lookups.
 //!
-//! Only requests that identify data **by hash** are cacheable — a hash is
-//! immutable, so the same hash always maps to the same data. Requests by
-//! height (e.g. `eth_getBlockByNumber`) are **not** handled here because the
+//! Only requests that identify data **by hash** are served from the cache — a
+//! hash is immutable, so the same hash always maps to the same data. Requests
+//! by height (e.g. `eth_getBlockByNumber`) are **not** served here because the
 //! block at a given height can change during a reorg; the chain's
-//! [`CallPlanner`](crate::upstream::call_plan::CallPlanner) resolves heights
-//! to hashes before the request reaches the cache.
+//! [`CallPlanner`](crate::upstream::call_plan::CallPlanner) resolves the heights
+//! it knows to hashes before the request reaches the cache. For the other
+//! heights the block that comes from the upstream is cached by its hash.
 //!
 //! Four kinds of calls are served (see [`CacheableCall`]):
 //! - **block by hash** with transaction hashes only;
@@ -51,13 +52,20 @@ use crate::upstream::state::UpstreamState;
 use crate::upstream::traits::{RpcUpstream, UpstreamError};
 use std::sync::Arc;
 
-/// A request for immutable data that the cache can hold.
+/// A request whose response the cache can hold.
 #[derive(Debug, PartialEq, Eq)]
 pub enum CacheableCall {
     /// Block by hash, transactions as hashes only.
     Block(BlockId),
     /// Block by hash with full transaction bodies.
     FullBlock(BlockId),
+    /// Block by height, transactions as hashes only. Never read from the cache,
+    /// since it's not known which block is at that height now, but the received
+    /// block is cached by its hash.
+    BlockByHeight,
+    /// Same as [`BlockByHeight`](Self::BlockByHeight), but with full
+    /// transaction bodies.
+    FullBlockByHeight,
     /// Single transaction by hash.
     Tx(TxId),
     /// Transaction receipt, by the transaction hash.
@@ -151,6 +159,7 @@ impl CachingUpstream {
                 let full = self.codec.rebuild_full_block(&block, &txs)?;
                 json_response(request_id, full.as_bytes())
             }
+            CacheableCall::BlockByHeight | CacheableCall::FullBlockByHeight => None,
             CacheableCall::Tx(hash) => {
                 let tx = self.caches.read_tx_by_hash(hash).await?;
                 json_response(request_id, tx.json.as_deref()?)
@@ -455,6 +464,36 @@ mod tests {
         );
         assert_eq!(caches.get_hash_by_height(0x64), None);
         assert!(caches.get_tx_by_hash(&TX_A_HASH.parse().unwrap()).is_none());
+    }
+
+    #[tokio::test]
+    async fn block_requested_by_height_is_cached_by_hash_only() {
+        let inner = Arc::new(StubUpstream::new());
+        let caches = Arc::new(Caches::new());
+        let up = CachingUpstream::new(
+            Arc::clone(&inner) as _,
+            Arc::clone(&caches),
+            EthereumCacheCodec,
+        );
+        let by_height = JsonRpcRequest::new(
+            1,
+            "eth_getBlockByNumber".into(),
+            serde_json::json!(["0x64", true]),
+        );
+
+        let received = up.call(&by_height).await.unwrap();
+        let by_hash = up.call(&full_block_request()).await.unwrap();
+
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            received.result.unwrap().get(),
+            by_hash.result.unwrap().get()
+        );
+
+        // There may be another block at that height the next time
+        assert_eq!(caches.get_hash_by_height(0x64), None);
+        up.call(&by_height).await.unwrap();
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

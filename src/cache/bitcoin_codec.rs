@@ -43,7 +43,11 @@ impl CacheCodec for BitcoinCacheCodec {
         match call {
             CacheableCall::Block(_) => parse_btc_block(raw_json).map(CacheUpdate::Block),
             // classify never produces these for Bitcoin
-            CacheableCall::FullBlock(_) | CacheableCall::Tx(_) | CacheableCall::Receipt(_) => None,
+            CacheableCall::FullBlock(_)
+            | CacheableCall::BlockByHeight
+            | CacheableCall::FullBlockByHeight
+            | CacheableCall::Tx(_)
+            | CacheableCall::Receipt(_) => None,
         }
     }
 
