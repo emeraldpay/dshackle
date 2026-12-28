@@ -38,10 +38,9 @@ cluster:
   upstreams:
     - id: base-node
       blockchain: ethereum
-      disable-validation: true # <1>
       methods:
         enabled:
-          - name: eth_chainId # <2>
+          - name: eth_chainId # <1>
             static: '"0x2105"'
           - name: net_version
             static: '"8453"'
@@ -52,10 +51,11 @@ cluster:
           ws:
             url: "wss://base-rpc.publicnode.com"
 ----
-<1> the validation checks the Chain ID of the node, and rejects a node with an ID other than Ethereum Mainnet.
-Note that it also disables the check of peers and synchronization status
-<2> by default Dshackle answers these methods itself, with the values of Ethereum Mainnet.
+<1> by default Dshackle answers these methods itself, with the values of Ethereum Mainnet.
 See <<static-methods>>
+
+Dshackle also verifies that the node has the same Chain ID as configured with the static `eth_chainId`, and doesn't use the node if it's different.
+The value must be a hex number, and it has to be set for each of such upstreams, because without it a node is expected to be on Ethereum Mainnet.
 
 All upstreams configured as `ethereum` are considered the same blockchain.
 So a separate instance of Dshackle is needed for each such blockchain, and it cannot be combined with Ethereum Mainnet.
