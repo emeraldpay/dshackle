@@ -39,6 +39,7 @@ use crate::jsonrpc::{JsonRpcResponse, RpcMethod};
 use crate::upstream::id::UpstreamId;
 use crate::upstream::traits::{RpcUpstream, UpstreamError};
 use serde_json::value::RawValue;
+use std::sync::Arc;
 
 /// Picks a `CallQuorum` strategy for each RPC method, and reports which
 /// methods the backing configuration considers callable or hardcoded.
@@ -106,6 +107,11 @@ pub trait CallQuorum: Send {
     /// strategies clamp their requirements (e.g. broadcast to N) against this.
     fn set_total_upstreams(&mut self, total: usize);
 
+    /// Tells the quorum the order in which the upstreams are preferred. When
+    /// they are called in parallel the answers come in any order, so a quorum
+    /// that has to choose between them can't rely on which one was first.
+    fn set_order(&mut self, _upstreams: &[Arc<dyn RpcUpstream>]) {}
+
     /// Record a successful upstream response. A response carrying a JSON-RPC
     /// error object is still a valid answer from the upstream and is treated
     /// as a successful outcome here — the caller forwards it to the client.
@@ -125,6 +131,13 @@ pub trait CallQuorum: Send {
     /// the last chance for a quorum to promote a tentative state into a final
     /// one (e.g. surface a connection error that was previously held back).
     fn close(&mut self) {}
+
+    /// How many more answers the quorum is sure to need. The router calls that
+    /// many upstreams at the same time. The default asks them one by one, as
+    /// the next one is needed only if the current one didn't give the answer.
+    fn answers_needed(&self) -> usize {
+        1
+    }
 
     /// Consume the accumulated state and return the final outcome.
     fn take_outcome(&mut self) -> QuorumOutcome;
