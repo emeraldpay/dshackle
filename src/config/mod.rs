@@ -25,6 +25,7 @@ pub mod main_config;
 pub mod monitoring;
 pub mod proxy;
 pub mod signature;
+pub mod text_values;
 pub mod tls;
 pub mod tokens;
 pub mod upstreams;
