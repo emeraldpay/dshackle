@@ -21,6 +21,8 @@
 //!   misconfigured upstream would otherwise poison responses and caches with
 //!   data from another chain. Checked until it passes once: the chain id of
 //!   a node never changes, so a confirmed upstream skips the probe.
+//!   EVM chains without their own name are configured as `ethereum` with a
+//!   static `eth_chainId`, and then it's that id the node has to serve.
 //! - `eth_syncing` (when `validate-syncing`) — a node performing initial
 //!   sync answers from an incomplete state.
 //! - `net_peerCount` vs `min-peers` (when `validate-peers`) — a node with
@@ -34,6 +36,8 @@ use crate::blockchain::TargetBlockchain;
 use crate::config::upstreams::Options;
 use crate::upstream::availability::UpstreamAvailability;
 use crate::upstream::ethereum::parse_hex_quantity;
+use crate::upstream::methods::ConfiguredMethods;
+use crate::upstream::quorum::QuorumFactory;
 use crate::upstream::traits::RpcUpstream;
 use crate::upstream::validation::{UpstreamValidator, probe};
 use emerald_api::proto::common::ChainRef;
@@ -47,10 +51,12 @@ pub struct EthereumValidator {
 }
 
 impl EthereumValidator {
-    pub fn new(chain: TargetBlockchain, options: Options) -> Self {
+    /// `methods` are the user's own methods of the upstream, without the chain
+    /// defaults: a static `eth_chainId` there redefines the expected chain.
+    pub fn new(chain: TargetBlockchain, options: Options, methods: &ConfiguredMethods) -> Self {
         Self {
             options,
-            expected_chain_id: evm_chain_id(chain),
+            expected_chain_id: expected_chain_id(chain, methods),
             chain_confirmed: AtomicBool::new(false),
         }
     }
@@ -83,7 +89,8 @@ impl EthereumValidator {
                     upstream = %upstream.id(),
                     expected,
                     actual,
-                    "upstream serves a different blockchain"
+                    "upstream serves a different blockchain; \
+                     if it's intended, set a static eth_chainId for the upstream"
                 );
                 UpstreamAvailability::Unavailable
             }
@@ -134,6 +141,23 @@ impl UpstreamValidator for EthereumValidator {
     }
 }
 
+/// The chain id the upstream has to serve, or `None` to skip the check.
+fn expected_chain_id(chain: TargetBlockchain, methods: &ConfiguredMethods) -> Option<u64> {
+    let Some(configured) = methods.hardcoded_response(&"eth_chainId".into()) else {
+        return evm_chain_id(chain);
+    };
+    let chain_id = parse_hex_quantity(configured.get());
+    if chain_id.is_none() {
+        // The override still says it's not the standard chain, so comparing
+        // with the standard id would reject a correct node.
+        tracing::warn!(
+            value = configured.get(),
+            "static eth_chainId is not a hex number, the blockchain of the upstream is not verified"
+        );
+    }
+    chain_id
+}
+
 /// EVM chain id (as answered by `eth_chainId`) for the supported chains.
 /// `None` skips the chain check — there is nothing reliable to compare with.
 fn evm_chain_id(chain: TargetBlockchain) -> Option<u64> {
@@ -158,7 +182,7 @@ fn evm_chain_id(chain: TargetBlockchain) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::upstreams::PartialOptions;
+    use crate::config::upstreams::{MethodConfig, MethodsConfig, PartialOptions};
     use crate::jsonrpc::{JsonRpcRequest, JsonRpcResponse};
     use crate::upstream::head::{Head, NoHead};
     use crate::upstream::id::UpstreamId;
@@ -243,7 +267,11 @@ mod tests {
     }
 
     fn default_validator() -> EthereumValidator {
-        EthereumValidator::new(ethereum(), options(PartialOptions::default()))
+        EthereumValidator::new(
+            ethereum(),
+            options(PartialOptions::default()),
+            &ConfiguredMethods::empty(),
+        )
     }
 
     #[tokio::test]
@@ -279,6 +307,7 @@ mod tests {
                 min_peers: Some(10),
                 ..Default::default()
             }),
+            &ConfiguredMethods::empty(),
         );
         let upstream = StubUpstream::new(&[
             ("eth_chainId", "\"0x1\""),
@@ -320,6 +349,64 @@ mod tests {
         assert_eq!(upstream.calls_of("eth_syncing"), 0);
     }
 
+    /// An upstream configured as `ethereum` with a static `eth_chainId`.
+    fn validator_with_static_chain_id(value: &str) -> EthereumValidator {
+        let methods = ConfiguredMethods::from_config(Some(&MethodsConfig {
+            enabled: vec![MethodConfig {
+                name: "eth_chainId".into(),
+                quorum: None,
+                static_value: Some(value.into()),
+            }],
+            disabled: vec![],
+        }));
+        EthereumValidator::new(ethereum(), options(PartialOptions::default()), &methods)
+    }
+
+    #[tokio::test]
+    async fn static_chain_id_redefines_expected_chain() {
+        // Both spellings are valid in the config: a JSON string and a bare value
+        for value in ["\"0x2105\"", "0x2105"] {
+            let validator = validator_with_static_chain_id(value);
+            let upstream = StubUpstream::new(&[
+                ("eth_chainId", "\"0x2105\""),
+                ("eth_syncing", "false"),
+                ("net_peerCount", "\"0x19\""),
+            ]);
+
+            assert_eq!(
+                validator.validate(&upstream).await,
+                UpstreamAvailability::Ok
+            );
+            assert_eq!(upstream.calls_of("eth_syncing"), 1);
+            assert_eq!(upstream.calls_of("net_peerCount"), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn node_not_matching_static_chain_id_is_unavailable() {
+        let validator = validator_with_static_chain_id("\"0x2105\"");
+
+        assert_eq!(
+            validator.validate(&StubUpstream::healthy()).await, // Mainnet
+            UpstreamAvailability::Unavailable
+        );
+    }
+
+    #[tokio::test]
+    async fn unreadable_static_chain_id_skips_chain_check() {
+        let validator = validator_with_static_chain_id("8453");
+        let upstream = StubUpstream::new(&[
+            ("eth_chainId", "\"0x2105\""),
+            ("eth_syncing", "true"),
+            ("net_peerCount", "\"0x19\""),
+        ]);
+
+        assert_eq!(
+            validator.validate(&upstream).await,
+            UpstreamAvailability::Syncing
+        );
+    }
+
     #[tokio::test]
     async fn chain_checked_only_until_confirmed() {
         let validator = default_validator();
@@ -340,6 +427,7 @@ mod tests {
                 validate_syncing: Some(false),
                 ..Default::default()
             }),
+            &ConfiguredMethods::empty(),
         );
         let upstream = StubUpstream::new(&[
             ("eth_chainId", "\"0x1\""),
@@ -362,6 +450,7 @@ mod tests {
                 validate_peers: Some(false),
                 ..Default::default()
             }),
+            &ConfiguredMethods::empty(),
         );
         let upstream = StubUpstream::new(&[("eth_chainId", "\"0x1\""), ("eth_syncing", "false")]);
 
@@ -380,6 +469,7 @@ mod tests {
                 min_peers: Some(0),
                 ..Default::default()
             }),
+            &ConfiguredMethods::empty(),
         );
         let upstream = StubUpstream::new(&[("eth_chainId", "\"0x1\""), ("eth_syncing", "false")]);
 
@@ -398,6 +488,7 @@ mod tests {
                 min_peers: Some(10),
                 ..Default::default()
             }),
+            &ConfiguredMethods::empty(),
         );
         let upstream = StubUpstream::new(&[
             ("eth_chainId", "\"0x1\""),

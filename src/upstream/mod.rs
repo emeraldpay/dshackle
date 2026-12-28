@@ -405,6 +405,9 @@ impl UpstreamManager {
                     };
                     let reader: Arc<dyn RpcUpstream> = Arc::new(OverloadGuard::new(reader));
 
+                    let configured_layer =
+                        Arc::new(ConfiguredMethods::from_config(upstream.methods.as_ref()));
+
                     // Validation probes the transport directly (`reader` at
                     // this point), below the method-filter and cache wrappers
                     // added later: a user's method allow-list must not fail
@@ -415,7 +418,11 @@ impl UpstreamManager {
                     } else {
                         validation::start_validation(
                             Arc::clone(&reader),
-                            Box::new(EthereumValidator::new(chain, options.clone())),
+                            Box::new(EthereumValidator::new(
+                                chain,
+                                options.clone(),
+                                &configured_layer,
+                            )),
                             options.validation_interval,
                             recheck,
                         );
@@ -427,8 +434,6 @@ impl UpstreamManager {
                     // chain-level `AggregatedMethods` factory.
                     let default_layer: Arc<dyn QuorumFactory> =
                         Arc::new(DefaultEthereumMethods::new(chain));
-                    let configured_layer =
-                        Arc::new(ConfiguredMethods::from_config(upstream.methods.as_ref()));
                     let methods: Arc<dyn QuorumFactory> =
                         Arc::new(LayeredMethods::new(default_layer, configured_layer));
 
